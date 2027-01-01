@@ -190,6 +190,11 @@ public class MainActivity extends ComponentActivity
     /** One link to the desktop, shared across activity restarts. */
     static final DesktopLink sDesktopLink = new DesktopLink();
     private PadGestures mPad;
+    private final KeyTranslator mKeys = new KeyTranslator(new KeyTranslator.Sink() {
+        @Override public void key(int code, boolean down) { Native.nativeSendKey(down ? 0 : 1, code); }
+        @Override public void action(String name) { sDesktopLink.action(name); }
+        @Override public String activeWindow() { return sDesktopLink.activeWindow(); }
+    });
 
     private final BroadcastReceiver compatibleBridgeReceiver = new BroadcastReceiver() {
         @Override
@@ -284,8 +289,10 @@ public class MainActivity extends ComponentActivity
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus)
             mAccessibilityCaptureReleased = false;
-        else
+        else {
             forgetCursorHidden();
+            mKeys.releaseAll();
+        }
         KeyInterceptor.recheck();
         if (hasFocus && clipboard != null) {
             clipboard.pushClipboard();
@@ -1716,7 +1723,7 @@ public class MainActivity extends ComponentActivity
         if (evdev == -1)
             return false;
 
-        Native.nativeSendKey(action, evdev);
+        mKeys.handle(evdev, action == 0);
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             if (keyCode == KeyEvent.KEYCODE_BRIGHTNESS_UP)
                 adjustWindowBrightness(WINDOW_BRIGHTNESS_STEP);
@@ -2456,8 +2463,11 @@ public class MainActivity extends ComponentActivity
         for (int[] btn : BUTTON_MAP) {
             boolean wasDown = (savedBS & btn[0]) != 0;
             boolean isDown  = (currentBS & btn[0]) != 0;
-            if (wasDown != isDown)
+            if (wasDown != isDown) {
+                if (isDown) mKeys.beforeClick();
                 Native.nativeSendMouseButton(btn[1], isDown);
+                if (!isDown) mKeys.afterClick();
+            }
         }
         savedBS = currentBS;
     }
