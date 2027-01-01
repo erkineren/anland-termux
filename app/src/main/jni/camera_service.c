@@ -56,7 +56,6 @@ static struct camera_state {
     /* Slot ownership handshake: slot_free[c][s] is true once the producer has DONE'd
      * that slot (or it has never been handed out), meaning we may write it. */
     pthread_mutex_t slot_lock[MAX_CAMERAS];
-    pthread_cond_t  slot_cond[MAX_CAMERAS];
     bool            slot_free[MAX_CAMERAS][CAMERA_SLOTS];
     int             cur_slot[MAX_CAMERAS];   /* next slot on_frame_available fills */
 
@@ -65,6 +64,9 @@ static struct camera_state {
     char           *cam_ids[MAX_CAMERAS];    /* strdup'd camera id strings */
     int             max_w[MAX_CAMERAS];      /* max YUV_420_888 output size  */
     int             max_h[MAX_CAMERAS];
+    uint8_t         facing[MAX_CAMERAS];     /* ACAMERA_LENS_FACING_*            */
+    bool            af_video[MAX_CAMERAS];   /* supports continuous autofocus    */
+    int32_t         fps_range[MAX_CAMERAS][2];   /* chosen AE range, 0 when unknown */
 
     /* Per-camera capture pipeline (NULL when not recording). */
     pthread_mutex_t cap_lock[MAX_CAMERAS];   /* guard start/stop races */
@@ -142,35 +144,32 @@ static void send_stream(int sock, uint8_t type, uint8_t slot, uint16_t fmt,
  * by on_frame_available on the NDK reader thread).
  * --------------------------------------------------------------- */
 
-/* Block until the producer has released `slot` (DONE) or timeoutMs elapses, then claim
- * it for writing. Returns 0 if the slot was free, -1 on timeout (claimed anyway, so we
- * drop/overwrite rather than stall forever when nothing is consuming). */
-static int cam_await_slot_free(int cam, int slot, int timeoutMs)
+/* Claim a slot that the producer has released (DONE). Returns -1 when it still holds
+ * both: the frame is dropped then. Never wait here, stopping the camera has to wait for
+ * the reader thread, and the DONE is delivered by the thread that stops the camera. */
+static int cam_claim_free_slot(int cam)
 {
-    if (cam < 0 || cam >= g_camera.num_cameras || slot < 0 || slot >= CAMERA_SLOTS)
-        return -1;
-
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeoutMs / 1000;
-    ts.tv_nsec += (long)(timeoutMs % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-
-    int rc = 0;
+    int claimed = -1;
     pthread_mutex_lock(&g_camera.slot_lock[cam]);
-    while (!g_camera.slot_free[cam][slot]) {
-        if (pthread_cond_timedwait(&g_camera.slot_cond[cam],
-                                   &g_camera.slot_lock[cam], &ts) == ETIMEDOUT) {
-            rc = -1;
-            break;
-        }
+    for (int k = 0; k < CAMERA_SLOTS && claimed < 0; k++) {
+        int slot = (g_camera.cur_slot[cam] + k) % CAMERA_SLOTS;
+        if (g_camera.slot_free[cam][slot])
+            claimed = slot;
     }
-    g_camera.slot_free[cam][slot] = false;   /* claim it for writing */
+    if (claimed >= 0) {
+        g_camera.slot_free[cam][claimed] = false;
+        g_camera.cur_slot[cam] = (claimed + 1) % CAMERA_SLOTS;
+    }
     pthread_mutex_unlock(&g_camera.slot_lock[cam]);
-    return rc;
+    return claimed;
+}
+
+static void cam_release_slots(int cam)
+{
+    pthread_mutex_lock(&g_camera.slot_lock[cam]);
+    for (int slot = 0; slot < CAMERA_SLOTS; slot++)
+        g_camera.slot_free[cam][slot] = true;
+    pthread_mutex_unlock(&g_camera.slot_lock[cam]);
 }
 
 /* Notify the producer that `slot` holds a fresh frame it can copy out. */
@@ -292,16 +291,14 @@ static void on_frame_available(void *context, AImageReader *reader)
     AImage_getPlanePixelStride(image, 2, &vPix);
     (void)yPix;
 
-    if (yData && uData && vData) {
-        int slot = g_camera.cur_slot[cam];
-        cam_await_slot_free(cam, slot, 1000);
+    int slot = yData && uData && vData ? cam_claim_free_slot(cam) : -1;
+    if (slot >= 0) {
         int fmt = cam_pack_frame(cam, slot,
                                  yData, yRow,
                                  uData, uRow, uPix,
                                  vData, vRow, vPix,
                                  w, h);
         cam_frame_ready(cam, slot, w, h, fmt);
-        g_camera.cur_slot[cam] = slot ^ 1;
     }
 
     AImage_delete(image);
@@ -422,10 +419,16 @@ static void cam_start_locked(int id, int width, int height)
     }
     uint8_t aeMode = ACAMERA_CONTROL_AE_MODE_ON;
     uint8_t awbMode = ACAMERA_CONTROL_AWB_MODE_AUTO;
-    uint8_t afMode = ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+    uint8_t afMode = g_camera.af_video[id] ? ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                           : ACAMERA_CONTROL_AF_MODE_OFF;
     ACaptureRequest_setEntry_u8(g_camera.request[id], ACAMERA_CONTROL_AE_MODE, 1, &aeMode);
     ACaptureRequest_setEntry_u8(g_camera.request[id], ACAMERA_CONTROL_AWB_MODE, 1, &awbMode);
     ACaptureRequest_setEntry_u8(g_camera.request[id], ACAMERA_CONTROL_AF_MODE, 1, &afMode);
+    if (g_camera.fps_range[id][1] > 0)
+        ACaptureRequest_setEntry_i32(g_camera.request[id],
+                                     ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2,
+                                     g_camera.fps_range[id]);
+    cam_release_slots(id);
 
     cs = ACameraCaptureSession_setRepeatingRequest(g_camera.session[id], NULL, 1,
                                                    &g_camera.request[id], NULL);
@@ -435,17 +438,26 @@ static void cam_start_locked(int id, int width, int height)
         return;
     }
 
-    g_camera.cur_slot[id] = 0;
-    LOGI("start: camera %d started %dx%d", id, w, h);
+    LOGI("start: camera %d started %dx%d, %d-%d fps", id, w, h,
+         g_camera.fps_range[id][0], g_camera.fps_range[id][1]);
 }
 
-/* Tear down the capture pipeline for one camera. Must hold cap_lock[id]. */
+/* Tear down the capture pipeline for one camera. Must hold cap_lock[id]. The device goes
+ * before the reader: closing it drains the requests in flight, which still need buffers
+ * of the reader. */
 static void cam_stop_locked(int id)
 {
+    const bool was_open = g_camera.device[id] != NULL;
+    if (g_camera.reader[id])
+        AImageReader_setImageListener(g_camera.reader[id], NULL);
     if (g_camera.session[id]) {
         ACameraCaptureSession_stopRepeating(g_camera.session[id]);
         ACameraCaptureSession_close(g_camera.session[id]);
         g_camera.session[id] = NULL;
+    }
+    if (g_camera.device[id]) {
+        ACameraDevice_close(g_camera.device[id]);
+        g_camera.device[id] = NULL;
     }
     if (g_camera.request[id]) {
         ACaptureRequest_free(g_camera.request[id]);
@@ -469,10 +481,8 @@ static void cam_stop_locked(int id)
         g_camera.reader[id] = NULL;
         g_camera.window[id] = NULL;
     }
-    if (g_camera.device[id]) {
-        ACameraDevice_close(g_camera.device[id]);
-        g_camera.device[id] = NULL;
-    }
+    if (was_open)
+        LOGI("stop: camera %d closed", id);
 }
 
 static void cam_start_recording(int id, int w, int h)
@@ -499,7 +509,7 @@ static void ctrl_handle_msg(const struct camera_ctrl_msg *hdr, const uint8_t *pa
 {
     switch (hdr->type) {
     case CAMERA_CTRL_GET_INFO: {
-        _Alignas(uint16_t) uint8_t reply[sizeof(struct camera_ctrl_msg) + 1 + MAX_CAMERAS * 4];
+        _Alignas(uint16_t) uint8_t reply[sizeof(struct camera_ctrl_msg) + 1 + MAX_CAMERAS * 5];
         struct camera_ctrl_msg *rh = (struct camera_ctrl_msg *)reply;
         rh->type = CAMERA_CTRL_INFO_REPLY;
         rh->reserved = 0;
@@ -513,6 +523,8 @@ static void ctrl_handle_msg(const struct camera_ctrl_msg *hdr, const uint8_t *pa
             memcpy(pl + off, &w16, sizeof(w16)); off += sizeof(w16);
             memcpy(pl + off, &h16, sizeof(h16)); off += sizeof(h16);
         }
+        for (int i = 0; i < n; i++)
+            pl[off++] = g_camera.facing[i];
         rh->len = (uint16_t)off;
         if (send(g_camera.ctrl_local, reply, sizeof(struct camera_ctrl_msg) + off,
                  MSG_NOSIGNAL) < 0)
@@ -571,7 +583,6 @@ static void stream_handle_msg(int cam, const struct cam_stream_msg *m)
             break;
         pthread_mutex_lock(&g_camera.slot_lock[cam]);
         g_camera.slot_free[cam][s] = true;
-        pthread_cond_broadcast(&g_camera.slot_cond[cam]);
         pthread_mutex_unlock(&g_camera.slot_lock[cam]);
         break;
     }
@@ -687,15 +698,9 @@ void camera_free_resource(struct resources res)
     for (int i = 0; i < g_camera.num_cameras; i++)
         cam_stop_recording(i);
 
-    /* Producer is gone: its DONEs will never come. Release every slot so a fresh
-     * producer/analyzer cycle isn't wedged waiting on a stale claim. */
-    for (int i = 0; i < g_camera.num_cameras; i++) {
-        pthread_mutex_lock(&g_camera.slot_lock[i]);
-        for (int s = 0; s < CAMERA_SLOTS; s++)
-            g_camera.slot_free[i][s] = true;
-        pthread_cond_broadcast(&g_camera.slot_cond[i]);
-        pthread_mutex_unlock(&g_camera.slot_lock[i]);
-    }
+    /* Producer is gone: its DONEs will never come. */
+    for (int i = 0; i < g_camera.num_cameras; i++)
+        cam_release_slots(i);
 }
 
 /* --- lifecycle --- */
@@ -705,8 +710,27 @@ bool camera_service_is_ready(void)
     return g_camera.ready;
 }
 
-/* Discover cameras via the NDK manager and cache the max YUV_420_888 output size of
- * each. Returns the camera count (>=0, capped at MAX_CAMERAS). */
+#define SWAP_ENTRIES(array, a, b) do { \
+        __typeof__((array)[0]) kept; \
+        memcpy(&kept, &(array)[a], sizeof(kept)); \
+        memcpy(&(array)[a], &(array)[b], sizeof(kept)); \
+        memcpy(&(array)[b], &kept, sizeof(kept)); \
+    } while (0)
+
+/* Only for what discover_cameras() has filled in. */
+static void swap_cameras(int a, int b)
+{
+    SWAP_ENTRIES(g_camera.cam_ids, a, b);
+    SWAP_ENTRIES(g_camera.max_w, a, b);
+    SWAP_ENTRIES(g_camera.max_h, a, b);
+    SWAP_ENTRIES(g_camera.facing, a, b);
+    SWAP_ENTRIES(g_camera.af_video, a, b);
+    SWAP_ENTRIES(g_camera.fps_range, a, b);
+}
+
+/* Discover cameras via the NDK manager and cache what the sessions need of each: the max
+ * YUV_420_888 output size, the side it faces, autofocus and frame rates. Returns the
+ * camera count (>=0, capped at MAX_CAMERAS). */
 static int discover_cameras(void)
 {
     g_camera.cam_mgr = ACameraManager_create();
@@ -727,6 +751,7 @@ static int discover_cameras(void)
 
     for (int i = 0; i < n; i++) {
         g_camera.cam_ids[i] = strdup(idList->cameraIds[i]);
+        g_camera.facing[i] = ACAMERA_LENS_FACING_EXTERNAL;
 
         ACameraMetadata *meta = NULL;
         if (ACameraManager_getCameraCharacteristics(g_camera.cam_mgr,
@@ -754,8 +779,34 @@ static int discover_cameras(void)
                 }
             }
         }
+        if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_FACING, &entry) == ACAMERA_OK
+                && entry.count > 0)
+            g_camera.facing[i] = entry.data.u8[0];
+        if (ACameraMetadata_getConstEntry(meta, ACAMERA_CONTROL_AF_AVAILABLE_MODES,
+                                          &entry) == ACAMERA_OK)
+            for (uint32_t k = 0; k < entry.count; k++)
+                g_camera.af_video[i] |=
+                        entry.data.u8[k] == ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+        /* 30 fps, but slower in a dark room instead of a dark picture. */
+        if (ACameraMetadata_getConstEntry(meta, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                                          &entry) == ACAMERA_OK)
+            for (uint32_t k = 0; k + 1 < entry.count; k += 2) {
+                int32_t low = entry.data.i32[k], high = entry.data.i32[k + 1];
+                int32_t *best = g_camera.fps_range[i];
+                if (high == 30 && (best[1] == 0 || low < best[0])) {
+                    best[0] = low;
+                    best[1] = high;
+                }
+            }
         ACameraMetadata_free(meta);
     }
+
+    /* Applications take the first camera by default, so the one that sees the user leads. */
+    for (int i = 1; i < n; i++)
+        if (g_camera.facing[i] == ACAMERA_LENS_FACING_FRONT) {
+            swap_cameras(0, i);
+            break;
+        }
 
     {
         char sb[256];
@@ -797,7 +848,6 @@ static int create_camera_shm(int i)
     for (int s = 0; s < CAMERA_SLOTS; s++)
         g_camera.slot_free[i][s] = true;
     pthread_mutex_init(&g_camera.slot_lock[i], NULL);
-    pthread_cond_init(&g_camera.slot_cond[i], NULL);
     pthread_mutex_init(&g_camera.cap_lock[i], NULL);
     return 0;
 }
@@ -897,7 +947,6 @@ void camera_service_destroy(void)
         free(g_camera.cam_ids[i]);
         if (g_camera.num_cameras > i) {
             pthread_mutex_destroy(&g_camera.slot_lock[i]);
-            pthread_cond_destroy(&g_camera.slot_cond[i]);
             pthread_mutex_destroy(&g_camera.cap_lock[i]);
         }
     }

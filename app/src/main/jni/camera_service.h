@@ -40,7 +40,7 @@
  *     0. consumer writes slot s, sends READY(s, w, h)
  *     1. consumer advances to the other slot for the next frame
  *     2. producer copies slot s out, sends DONE(s)
- *     3. consumer waits for DONE before reusing slot s (1s timeout, then drops)
+ *     3. consumer reuses slot s after DONE and drops frames while it has no free slot
  */
 
 /* ---- control-channel protocol (over ctrl_fd) ---- */
@@ -55,7 +55,8 @@ struct camera_ctrl_msg {
 #define CAMERA_CTRL_GET_INFO     0x01  /* no payload */
 #define CAMERA_CTRL_START_RECORD 0x02  /* payload: id(1B) w(2B,LE) h(2B,LE) */
 #define CAMERA_CTRL_STOP_RECORD  0x03  /* payload: id(1B) */
-#define CAMERA_CTRL_INFO_REPLY   0x81  /* payload: num_cameras(1B) + per-cam w,h */
+#define CAMERA_CTRL_INFO_REPLY   0x81  /* payload: num_cameras(1B) + per-cam w,h
+                                        * + per-cam facing(1B, ACAMERA_LENS_FACING_*) */
 
 /* ---- stream-channel control protocol (over stream_fd[i], SEQPACKET) ---- */
 
