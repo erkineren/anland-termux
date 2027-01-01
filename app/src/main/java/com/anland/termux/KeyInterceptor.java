@@ -9,7 +9,9 @@ import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.Toast;
 
@@ -128,6 +130,7 @@ public class KeyInterceptor extends AccessibilityService {
         boolean shouldBeEnabled = (a != null && self != null) && a.isAccessibilityInterceptEnabled();
         if (self == null)
             return;
+        self.capturePointer(shouldBeEnabled && a.isPointerInterceptReady());
         handler.removeCallbacks(disableImmediatelyCallback);
         if (shouldBeEnabled != self.enabled) {
             if (shouldBeEnabled) {
@@ -170,6 +173,28 @@ public class KeyInterceptor extends AccessibilityService {
         recheck();
 
         return ret;
+    }
+
+    private boolean pointerCaptured = false;
+
+    /**
+     * While the desktop is in front, mouse and touchpad events come here before the system sees them.
+     * This has to be released immediately on leaving, or the cursor cannot click anywhere in Android.
+     */
+    private void capturePointer(boolean capture) {
+        if (pointerCaptured == capture || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            return;
+        AccessibilityServiceInfo info = getServiceInfo();
+        if (info == null) return;
+        info.setMotionEventSources(capture ? InputDevice.SOURCE_MOUSE : 0);
+        setServiceInfo(info);
+        pointerCaptured = capture;
+    }
+
+    @Override
+    public void onMotionEvent(MotionEvent event) {
+        MainActivity instance = getMainActivity();
+        if (instance != null) instance.handlePointerDevice(event);
     }
 
     @Override

@@ -111,6 +111,7 @@ public class MainActivity extends ComponentActivity
     private static final String KEY_HUD_LAYOUT_SLOT = "hud_layout_slot";
     // Linux input-event-codes.h: KEY_BACK (the browser-back key).
     private static final int EVDEV_BROWSER_BACK = 158;
+    private static final int EVDEV_BROWSER_FORWARD = 159;
     private static final int EVDEV_KEY_BRIGHTNESSDOWN = 224;
     private static final int EVDEV_KEY_BRIGHTNESSUP = 225;
     // When on, the IME and extra-keys bar float over the display instead of
@@ -185,6 +186,10 @@ public class MainActivity extends ComponentActivity
     private boolean mVirtualKeyboardVisibleBeforePip = false;
     // Layout JSON the current bar was built from; used to detect edits on resume.
     private String mAppliedLayoutJson = "";
+
+    /** One link to the desktop, shared across activity restarts. */
+    static final DesktopLink sDesktopLink = new DesktopLink();
+    private PadGestures mPad;
 
     private final BroadcastReceiver compatibleBridgeReceiver = new BroadcastReceiver() {
         @Override
@@ -279,6 +284,8 @@ public class MainActivity extends ComponentActivity
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus)
             mAccessibilityCaptureReleased = false;
+        else
+            forgetCursorHidden();
         KeyInterceptor.recheck();
         if (hasFocus && clipboard != null) {
             clipboard.pushClipboard();
@@ -473,6 +480,7 @@ public class MainActivity extends ComponentActivity
         mRoot = root;
         mDensity = getResources().getDisplayMetrics().density;
         mCapturedTouchpad = new Touchpad(this, new CapturedTouchpadOutput(), false);
+        mPad = new PadGestures(new PadHost(), sDesktopLink, mDensity);
         mKeyboardFloating = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean(KEY_KEYBOARD_FLOATING, true);
         buildExtraKeysBar();
@@ -1572,15 +1580,8 @@ public class MainActivity extends ComponentActivity
                 return virtualTouchpad.onTouch(event);
             }
 
-            if (isMouseEvent(event)) {
-                int cls = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                        ? event.getClassification() : MotionEvent.CLASSIFICATION_NONE;
-                if (cls == CLASSIFICATION_TWO_FINGER_SWIPE)
-                    return handleTouchpadScroll(event);
-                if (cls == CLASSIFICATION_MULTI_FINGER_SWIPE || cls == CLASSIFICATION_PINCH)
-                    return handleTouchEvent(event);
-                return handleMouseEvent(event);
-            }
+            if (isMouseEvent(event))
+                return handlePointerDevice(event);
             return handleTouchEvent(event);
         } finally {
             event.offsetLocation(offsetX, offsetY);
@@ -1592,34 +1593,14 @@ public class MainActivity extends ComponentActivity
         if (isHudEditing() || isShowingDisconnectedScreen())
             return super.onGenericMotionEvent(event);
         if (isMouseEvent(event)) {
-            int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_HOVER_MOVE) {
-                surfaceView.getLocationInWindow(mSurfaceLocationInWindow);
-                float surfaceX = event.getX() - mSurfaceLocationInWindow[0];
-                float surfaceY = event.getY() - mSurfaceLocationInWindow[1];
-
-                // Масштабирование
-                float scaleX = (customScreenWidth > 0 && viewWidth > 0) ?
-                        (float)customScreenWidth / viewWidth : 1.0f;
-                float scaleY = (customScreenHeight > 0 && viewHeight > 0) ?
-                        (float)customScreenHeight / viewHeight : 1.0f;
-
-                Native.nativeSendMouseMotion(surfaceX * scaleX, surfaceY * scaleY,
-                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
-                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
-                mPointerX = surfaceX * scaleX;
-                mPointerY = surfaceY * scaleY;
-                mPointerPositionKnown = true;
-                return true;
-            }
-            if (action == MotionEvent.ACTION_SCROLL) {
-                float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-                float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
-                if (vScroll != 0)
-                    Native.nativeSendMouseScroll(0, -vScroll * 10);
-                if (hScroll != 0)
-                    Native.nativeSendMouseScroll(1, hScroll * 10);
-                return true;
+            if (!mAndroidCursorHidden && hasWindowFocus() && !mRoot.getHandler().hasCallbacks(mMarkCursorHidden))
+                mRoot.postDelayed(mMarkCursorHidden, CURSOR_HIDE_DELAY_MS);
+            surfaceView.getLocationInWindow(mSurfaceLocationInWindow);
+            event.offsetLocation(-mSurfaceLocationInWindow[0], -mSurfaceLocationInWindow[1]);
+            try {
+                if (handlePointerDevice(event)) return true;
+            } finally {
+                event.offsetLocation(mSurfaceLocationInWindow[0], mSurfaceLocationInWindow[1]);
             }
         }
         return super.onGenericMotionEvent(event);
@@ -1863,10 +1844,6 @@ public class MainActivity extends ComponentActivity
             surfaceView.releasePointerCapture();
     }
 
-    private static final int CLASSIFICATION_TWO_FINGER_SWIPE = 3;
-    private static final int CLASSIFICATION_MULTI_FINGER_SWIPE = 4;
-    private static final int CLASSIFICATION_PINCH = 5;
-
     private int savedBS = 0;
 
     private static final int[][] BUTTON_MAP = {
@@ -1886,6 +1863,76 @@ public class MainActivity extends ComponentActivity
         int toolType = event.getToolType(event.getActionIndex());
         return toolType == MotionEvent.TOOL_TYPE_MOUSE
             || toolType == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    // Android hides its own cursor only when the window receives a hover event. That has to happen before
+    // the accessibility service takes the events over, or both cursors stay on screen.
+    private static final long CURSOR_HIDE_DELAY_MS = 40;
+    private boolean mAndroidCursorHidden = false;
+    private final Runnable mMarkCursorHidden = () -> {
+        mAndroidCursorHidden = true;
+        KeyInterceptor.recheck();
+    };
+
+    boolean isPointerInterceptReady() {
+        return mAndroidCursorHidden && isAccessibilityInterceptEnabled();
+    }
+
+    private void forgetCursorHidden() {
+        mRoot.removeCallbacks(mMarkCursorHidden);
+        mAndroidCursorHidden = false;
+    }
+
+    /**
+     * Mouse and touchpad input. With the accessibility service active the events come from there, ahead of
+     * the system, which never delivers multi-finger swipes to a window. Otherwise they come from the window.
+     */
+    boolean handlePointerDevice(MotionEvent event) {
+        if (isHudEditing() || isShowingDisconnectedScreen()) return false;
+        if (mPad.handle(event)) return true;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_HOVER_ENTER:
+            case MotionEvent.ACTION_HOVER_MOVE:
+                movePointer(event);
+                return true;
+            case MotionEvent.ACTION_HOVER_EXIT:
+                return true;
+            case MotionEvent.ACTION_SCROLL:
+                float vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                float horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                if (vertical != 0) Native.nativeSendMouseScroll(0, -vertical * 10);
+                if (horizontal != 0) Native.nativeSendMouseScroll(1, horizontal * 10);
+                return true;
+            default:
+                return handleMouseEvent(event);
+        }
+    }
+
+    private void movePointer(MotionEvent event) {
+        float scaleX = capturedPointerScaleX(), scaleY = capturedPointerScaleY();
+        mPointerX = event.getX() * scaleX;
+        mPointerY = event.getY() * scaleY;
+        mPointerPositionKnown = true;
+        Native.nativeSendMouseMotion(mPointerX, mPointerY,
+                event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
+                event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
+    }
+
+    private final class PadHost implements PadGestures.Host {
+        @Override public void scroll(int axis, float value) {
+            Native.nativeSendMouseScroll(axis, value);
+        }
+
+        @Override public void historyKey(boolean back) {
+            int key = back ? EVDEV_BROWSER_BACK : EVDEV_BROWSER_FORWARD;
+            Native.nativeSendKey(0, key);
+            Native.nativeSendKey(1, key);
+        }
+
+        @Override public void leaveDesktop() {
+            startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
     }
 
     private boolean handleMouseEvent(MotionEvent event) {
@@ -2472,18 +2519,6 @@ public class MainActivity extends ComponentActivity
 
     private static float clamp(float value, float min, float max) {
         return Math.max(min, Math.min(max, value));
-    }
-
-    private boolean handleTouchpadScroll(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            float scrollX = event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE);
-            float scrollY = event.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE);
-            if (scrollY != 0)
-                Native.nativeSendMouseScroll(0, scrollY);
-            if (scrollX != 0)
-                Native.nativeSendMouseScroll(1, -scrollX);
-        }
-        return true;
     }
 
     // 原有 handleTouchEvent 一字未改

@@ -1,0 +1,109 @@
+package com.anland.termux;
+
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
+/**
+ * Talks to the "padlink" plugin inside KWin. Gestures and stylus events go out, the name of the
+ * active window comes back. Reconnects by itself when the desktop restarts.
+ */
+final class DesktopLink {
+    private static final String SOCKET = "/data/data/com.termux/files/usr/tmp/run/pad-link.sock";
+    private static final long RETRY_MS = 1000;
+
+    private final Handler writer;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private LocalSocket socket;
+    private OutputStream output;
+    private volatile boolean connected;
+    private volatile String activeWindow = "";
+
+    DesktopLink() {
+        HandlerThread thread = new HandlerThread("desktop-link");
+        thread.start();
+        writer = new Handler(thread.getLooper());
+        writer.post(this::connect);
+    }
+
+    boolean isConnected() {
+        return connected;
+    }
+
+    /** Application id of the active window, for example "org.kde.konsole". */
+    String activeWindow() {
+        return activeWindow;
+    }
+
+    void swipeBegin() { send("SB"); }
+    void swipeUpdate(float dx, float dy) { send(String.format(Locale.ROOT, "SU %.2f %.2f", dx, dy)); }
+    void swipeEnd(float speedX, float speedY) { send(String.format(Locale.ROOT, "SE %.0f %.0f", speedX, speedY)); }
+    void swipeCancel() { send("SC"); }
+    void pinchBegin() { send("PB"); }
+    void pinchUpdate(float scale) { send(String.format(Locale.ROOT, "PU %.5f", scale)); }
+    void pinchEnd() { send("PE"); }
+    void pen(char kind, float x, float y, float pressure, float tiltX, float tiltY, boolean tip) {
+        send(String.format(Locale.ROOT, "T%c %.2f %.2f %.4f %.1f %.1f %d", kind, x, y, pressure, tiltX, tiltY, tip ? 1 : 0));
+    }
+    void penButton(int button, boolean pressed) { send("TB " + button + ' ' + (pressed ? 1 : 0)); }
+    void action(String name) { send("A " + name); }
+
+    private void send(String line) {
+        if (!connected) return;
+        byte[] bytes = (line + '\n').getBytes(StandardCharsets.UTF_8);
+        writer.post(() -> {
+            if (output == null) return;
+            try {
+                output.write(bytes);
+            } catch (IOException e) {
+                disconnect();
+            }
+        });
+    }
+
+    private void connect() {
+        try {
+            LocalSocket candidate = new LocalSocket();
+            candidate.connect(new LocalSocketAddress(SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
+            socket = candidate;
+            output = candidate.getOutputStream();
+            connected = true;
+            new Thread(() -> listen(candidate), "desktop-link-reader").start();
+        } catch (IOException e) {
+            writer.postDelayed(this::connect, RETRY_MS);
+        }
+    }
+
+    private void listen(LocalSocket source) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(source.getInputStream(), StandardCharsets.UTF_8))) {
+            for (String line; (line = reader.readLine()) != null; ) {
+                if (line.startsWith("W ")) activeWindow = line.substring(2);
+            }
+        } catch (IOException ignored) {
+        }
+        writer.post(() -> {
+            if (socket == source) disconnect();
+        });
+    }
+
+    private void disconnect() {
+        connected = false;
+        activeWindow = "";
+        output = null;
+        try {
+            if (socket != null) socket.close();
+        } catch (IOException ignored) {
+        }
+        socket = null;
+        writer.postDelayed(this::connect, RETRY_MS);
+    }
+}
