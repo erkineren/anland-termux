@@ -26,6 +26,8 @@
 #define WANT_CAP_CHANNELS  1
 #define MAX_DGRAM          (64 * 1024)
 #define MIC_MAX_FRAMES     1024   /* upper bound on frames per mic read */
+#define MIC_READ_TIMEOUT_MS 100
+#define MIC_STALL_READS    10     /* reads without data before the stream is reopened */
 #define PLAY_POLL_MS       100
 #define PLAY_RING_MS       160
 #define PLAY_RING_MIN      (32 * 1024)
@@ -41,6 +43,10 @@
 struct audio_bridge {
     volatile bool running;
     volatile bool mic_enabled;
+    /* The producer says when something records (AUDIO_MSG_CAPTURE). Producers without
+     * that message never set capture_announced and get the microphone all the time. */
+    volatile bool capture_announced;
+    volatile bool capture_wanted;
 
     /* The live connection. Set by audio_set_ctx() from the render thread, read by
      * the audio threads -- same lightweight convention as the event thread's
@@ -345,7 +351,11 @@ static AAudioStream *open_stream(struct audio_bridge *bridge,
         AAudioStreamBuilder_setErrorCallback(bld, play_error_cb, bridge);
     } else {
         AAudioStreamBuilder_setInputPreset(bld, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION);
-        AAudioStreamBuilder_setPerformanceMode(bld, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        /* Not LOW_LATENCY: that path reads the hardware buffer against a predicted clock.
+         * Once the prediction is off (after the device slept, for example) every read
+         * misses its deadline, spins and writes a dozen log lines, which costs more than
+         * three cores together with Android's log service. */
+        AAudioStreamBuilder_setPerformanceMode(bld, AAUDIO_PERFORMANCE_MODE_NONE);
     }
 
     AAudioStream *stream = NULL;
@@ -536,6 +546,7 @@ static void *play_thread_func(void *arg)
             pthread_mutex_unlock(&b->play_lock);
             had_fd = false;
             last_fd = fd;
+            b->capture_wanted = false;   /* a new connection announces it again */
         }
 
         if (fd < 0) {
@@ -578,10 +589,18 @@ static void *play_thread_func(void *arg)
 
         struct audio_msg h;
         memcpy(&h, b->rx, sizeof(h));
-        if (h.type != AUDIO_MSG_PCM)
-            continue;   /* the producer only sends PCM back; formats flow upstream */
-
         size_t avail = (size_t)n - sizeof(struct audio_msg);
+        if (h.type == AUDIO_MSG_CAPTURE && avail >= sizeof(uint32_t)) {
+            uint32_t active;
+            memcpy(&active, b->rx + sizeof(h), sizeof(active));
+            b->capture_wanted = active != 0;
+            b->capture_announced = true;
+            LOGI("desktop %s the microphone", active ? "uses" : "released");
+            continue;
+        }
+        if (h.type != AUDIO_MSG_PCM)
+            continue;   /* formats only flow upstream */
+
         size_t bytes = h.size < avail ? h.size : avail;
         int play_channels = b->play_channels > 0 ? b->play_channels : WANT_PLAY_CHANNELS;
         size_t frame_bytes = sizeof(int16_t) * (size_t)play_channels;
@@ -600,52 +619,96 @@ static void *play_thread_func(void *arg)
 
 /* ---- capture: mic -> socket ---- */
 
+static void close_rec_stream(struct audio_bridge *b)
+{
+    if (!b->rec)
+        return;
+    AAudioStream_requestStop(b->rec);
+    AAudioStream_close(b->rec);
+    b->rec = NULL;
+}
+
+/* Opens the microphone and announces its format when the device changed it. */
+static bool open_rec_stream(struct audio_bridge *b)
+{
+    b->rec = open_stream(b, AAUDIO_DIRECTION_INPUT, WANT_CAP_CHANNELS);
+    if (!b->rec)
+        return false;
+
+    int rate = AAudioStream_getSampleRate(b->rec);
+    int channels = AAudioStream_getChannelCount(b->rec);
+    if (rate != b->cap_rate || channels != b->cap_channels) {
+        b->cap_rate = rate;
+        b->cap_channels = channels;
+        b->resend_formats = true;
+    }
+    return true;
+}
+
+static bool capture_needed(struct audio_bridge *b, int fd)
+{
+    return b->mic_enabled && fd >= 0 && (b->capture_wanted || !b->capture_announced);
+}
+
 static void *cap_thread_func(void *arg)
 {
     struct audio_bridge *b = arg;
     LOGI("capture thread started");
 
-    bool started = false;
-    int cap_channels = b->cap_channels > 0 ? b->cap_channels : WANT_CAP_CHANNELS;
-    int16_t *buf = malloc((size_t)MIC_MAX_FRAMES * (size_t)cap_channels * sizeof(*buf));
-    if (!buf) {
-        LOGE("allocate capture buffer failed");
-        return NULL;
-    }
-    /* ~10 ms per read at the device rate, capped to the buffer. */
-    int32_t mic_frames = b->cap_rate / 100;
-    if (mic_frames <= 0)
-        mic_frames = 1;
-    if (mic_frames > MIC_MAX_FRAMES)
-        mic_frames = MIC_MAX_FRAMES;
+    int16_t *buf = NULL;
+    size_t buf_samples = 0;
+    int stalled = 0;
 
     while (b->running) {
         int fd = current_fd(b);
-        if (!b->mic_enabled || fd < 0) {
-            if (started && b->rec) {
-                AAudioStream_requestStop(b->rec);
-                started = false;
-            }
+        if (!capture_needed(b, fd)) {
+            /* Closed, not only stopped: Android then hides its microphone indicator
+             * and the codec can sleep. */
+            close_rec_stream(b);
             usleep(20000);
             continue;
         }
         if (!b->rec) {
-            usleep(20000);
-            continue;
-        }
-        if (!started) {
-            if (AAudioStream_requestStart(b->rec) != AAUDIO_OK) {
-                usleep(50000);
+            stalled = 0;
+            if (!open_rec_stream(b) || AAudioStream_requestStart(b->rec) != AAUDIO_OK) {
+                close_rec_stream(b);
+                usleep(500000);
                 continue;
             }
-            started = true;
         }
 
-        int32_t got = AAudioStream_read(b->rec, buf, mic_frames, 100 * 1000 * 1000L);
-        if (got <= 0)
-            continue;
+        /* ~10 ms per read at the device rate. */
+        int32_t mic_frames = b->cap_rate / 100;
+        if (mic_frames <= 0)
+            mic_frames = 1;
+        if (mic_frames > MIC_MAX_FRAMES)
+            mic_frames = MIC_MAX_FRAMES;
+        size_t samples = (size_t)mic_frames * (size_t)b->cap_channels;
+        if (samples > buf_samples) {
+            int16_t *grown = realloc(buf, samples * sizeof(*buf));
+            if (!grown) {
+                LOGE("allocate capture buffer failed");
+                break;
+            }
+            buf = grown;
+            buf_samples = samples;
+        }
 
-        uint32_t bytes = (uint32_t)got * sizeof(int16_t) * (uint32_t)cap_channels;
+        int32_t got = AAudioStream_read(b->rec, buf, mic_frames, MIC_READ_TIMEOUT_MS * 1000000L);
+        if (got <= 0) {
+            /* An error (headset unplugged, microphone taken away) or silence from the
+             * driver: start over with a fresh stream instead of reading a dead one. */
+            if (got < 0 || ++stalled >= MIC_STALL_READS) {
+                LOGE("microphone gave no data (%s), reopening",
+                     got < 0 ? AAudio_convertResultToText(got) : "timeout");
+                close_rec_stream(b);
+                usleep(200000);
+            }
+            continue;
+        }
+        stalled = 0;
+
+        uint32_t bytes = (uint32_t)got * sizeof(int16_t) * (uint32_t)b->cap_channels;
         struct audio_msg h = { .type = AUDIO_MSG_PCM, .size = bytes };
         struct iovec iov[2] = {
             { .iov_base = &h, .iov_len = sizeof(h) },
@@ -655,8 +718,7 @@ static void *cap_thread_func(void *arg)
         sendmsg(fd, &m, MSG_DONTWAIT | MSG_NOSIGNAL);   /* drop if the socket is full */
     }
 
-    if (started && b->rec)
-        AAudioStream_requestStop(b->rec);
+    close_rec_stream(b);
     free(buf);
     LOGI("capture thread stopped");
     return NULL;
@@ -678,22 +740,17 @@ void audio_start(void)
     b->play_error = false;
     open_play_stream(b, true);
 
-    /* Open the input stream even before the mic is enabled; it is started/stopped
-     * by the capture thread. May be NULL if RECORD_AUDIO is not granted. */
+    /* The capture thread opens the input stream when it is needed. Until then this is
+     * the format the producer hears about; a different one is announced on opening. */
     b->cap_rate = 48000;
     b->cap_channels = WANT_CAP_CHANNELS;
-    b->rec = open_stream(b, AAUDIO_DIRECTION_INPUT, WANT_CAP_CHANNELS);
-    if (b->rec) {
-        b->cap_rate = AAudioStream_getSampleRate(b->rec);
-        b->cap_channels = AAudioStream_getChannelCount(b->rec);
-    }
     LOGI("device formats: playback %d Hz x%d, capture %d Hz x%d",
          b->play_rate, b->play_channels, b->cap_rate, b->cap_channels);
 
     b->running = true;
     pthread_create(&b->play_thread, NULL, play_thread_func, b);
     pthread_create(&b->cap_thread, NULL, cap_thread_func, b);
-    LOGI("audio bridge started (play=%p rec=%p)", (void *)b->play, (void *)b->rec);
+    LOGI("audio bridge started");
 }
 
 void audio_stop(void)
@@ -706,11 +763,6 @@ void audio_stop(void)
     pthread_join(b->cap_thread, NULL);
 
     close_play_stream(b, true);
-    if (b->rec) {
-        AAudioStream_requestStop(b->rec);
-        AAudioStream_close(b->rec);
-        b->rec = NULL;
-    }
     pthread_mutex_lock(&b->play_lock);
     free(b->play_ring);
     b->play_ring = NULL;
