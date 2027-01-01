@@ -183,12 +183,11 @@ static void cam_frame_ready(int cam, int slot, int w, int h, int fmt)
 }
 
 /*
- * Pack a YUV_420_888 frame from the AImage plane buffers into the shm slot as NV21
- * (Y plane + interleaved V,U), which is the producer's fixed node format. NV21 is the
- * overwhelming Android default, so the common path is a verbatim chroma memcpy with no
- * de-interleave; the rare NV12 / planar sources are converted with a light per-pair
- * loop. Returns CAM_FMT_NV21. Bounds are guaranteed: w*h*3/2 <= slot_bytes (sized for
- * the camera max).
+ * Pack a YUV_420_888 frame from the AImage plane buffers into the shm slot as NV12
+ * (Y plane + interleaved U,V), which is the producer's fixed node format. Chromium and
+ * WebRTC know NV12 but not NV21, the usual Android layout, so each chroma pair is
+ * swapped; the compiler turns that loop into byte-reverse vector instructions. Returns
+ * CAM_FMT_NV12. Bounds are guaranteed: w*h*3/2 <= slot_bytes (sized for the camera max).
  */
 static int cam_pack_frame(int cam, int slot,
                           const uint8_t *y, int yRow,
@@ -220,35 +219,35 @@ static int cam_pack_frame(int cam, int slot,
 
     int chh = h / 2;
     int cw = w / 2;
-    if (uPix == 2 && vPix == 2 && v < u) {
-        /* Source is NV21 (V before U): the interleaved V,U block is already NV21. */
+    if (uPix == 2 && vPix == 2 && u < v) {
+        /* Source is NV12 (U before V): the interleaved U,V block is already NV12. */
         for (int r = 0; r < chh; r++) {
-            memcpy(p, v + (size_t)r * vRow, (size_t)w);
+            memcpy(p, u + (size_t)r * uRow, (size_t)w);
             p += w;
         }
     } else if (uPix == 2 && vPix == 2) {
-        /* Source is NV12 (U,V interleaved): swap each pair to V,U. */
+        /* Source is NV21 (V,U interleaved): swap each pair to U,V. */
         for (int r = 0; r < chh; r++) {
-            const uint8_t *su = u + (size_t)r * uRow;  /* U at [0], V at [1] */
+            const uint8_t *sv = v + (size_t)r * vRow;  /* V at [0], U at [1] */
             for (int k = 0; k < cw; k++) {
-                p[2 * k]     = su[2 * k + 1];  /* V */
-                p[2 * k + 1] = su[2 * k];      /* U */
+                p[2 * k]     = sv[2 * k + 1];  /* U */
+                p[2 * k + 1] = sv[2 * k];      /* V */
             }
             p += w;
         }
     } else {
-        /* Planar source (pixelStride 1): interleave V,U. */
+        /* Planar source (pixelStride 1): interleave U,V. */
         for (int r = 0; r < chh; r++) {
             const uint8_t *su = u + (size_t)r * uRow;
             const uint8_t *sv = v + (size_t)r * vRow;
             for (int k = 0; k < cw; k++) {
-                p[2 * k]     = sv[k];  /* V */
-                p[2 * k + 1] = su[k];  /* U */
+                p[2 * k]     = su[k];  /* U */
+                p[2 * k + 1] = sv[k];  /* V */
             }
             p += w;
         }
     }
-    return CAM_FMT_NV21;
+    return CAM_FMT_NV12;
 }
 
 /*
