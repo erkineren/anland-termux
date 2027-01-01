@@ -291,6 +291,22 @@ public class MainActivity extends ComponentActivity
                 ? getDisplay() : getWindowManager().getDefaultDisplay();
     }
 
+    /** The system may keep this window at 60 Hz. Ask for the fastest mode of the same resolution. */
+    private void requestFastestDisplayMode() {
+        Display display = getActivityDisplay();
+        if (display == null) return;
+        Display.Mode current = display.getMode(), best = current;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                    && mode.getRefreshRate() > best.getRefreshRate())
+                best = mode;
+        }
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        params.preferredDisplayModeId = best.getModeId();
+        getWindow().setAttributes(params);
+    }
+
     private void pushRefreshRate() {
         Display d = getActivityDisplay();
         if (d != null)
@@ -417,6 +433,7 @@ public class MainActivity extends ComponentActivity
         }
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         applySavedWindowBrightness();
+        requestFastestDisplayMode();
 
         surfaceView = new SurfaceView(this);
         surfaceView.setFocusable(true);
