@@ -421,6 +421,8 @@ public class MainActivity extends ComponentActivity
         surfaceView = new SurfaceView(this);
         surfaceView.setFocusable(true);
         surfaceView.setFocusableInTouchMode(true);
+        // Otherwise Android frames the focused surface in green once a hardware keyboard is used.
+        surfaceView.setDefaultFocusHighlightEnabled(false);
         systemIme = new SystemIME(this, this);
 
         FrameLayout root = new FrameLayout(this) {
@@ -441,6 +443,7 @@ public class MainActivity extends ComponentActivity
             }
         };
         root.setBackgroundColor(Color.BLACK);
+        root.setDefaultFocusHighlightEnabled(false);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT));
