@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -27,6 +28,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,8 +41,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
+/** What the screen says about a desktop that was asked to start. */
+internal object DesktopStart {
+    var running by mutableStateOf(false)
+        @JvmStatic get
+        @JvmStatic set
+}
+
 internal fun createDisconnectedScreen(
     context: Context,
+    onStart: Runnable?,
     onSettings: Runnable,
     onHelp: Runnable,
     onExit: Runnable,
@@ -70,12 +82,15 @@ internal fun createDisconnectedScreen(
                         modifier = Modifier.size(width = 125.dp, height = 100.dp),
                     )
                     Text(
-                        text = stringResource(R.string.disconnected_title),
+                        text = stringResource(
+                            if (DesktopStart.running) R.string.desktop_starting else R.string.disconnected_title),
                         color = Color.White,
                         style = MaterialTheme.typography.titleLarge,
                         textAlign = TextAlign.Center,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onStart != null && !DesktopStart.running)
+                            DisconnectedAction(Icons.Filled.PlayArrow, R.string.desktop_start, onStart)
                         DisconnectedAction(Icons.Filled.Settings, R.string.settings_title, onSettings)
                         DisconnectedAction(Icons.AutoMirrored.Filled.HelpOutline, R.string.disconnected_help, onHelp)
                         DisconnectedAction(Icons.AutoMirrored.Filled.ExitToApp, R.string.user_response_exit, onExit)

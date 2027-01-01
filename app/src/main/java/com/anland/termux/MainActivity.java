@@ -66,6 +66,7 @@ public class MainActivity extends ComponentActivity
             "https://github.com/lfdevs/anland-termux/blob/main/docs/user-guide.md";
     private static final int CONNECTION_CHECK_INTERVAL_MS = 200;
     private static final int DISCONNECTED_SCREEN_DELAY_MS = 1500;
+    private static final long DESKTOP_START_TIMEOUT_MS = 30000;
 
     private SurfaceView surfaceView;
     private boolean surfaceReady = false;
@@ -148,8 +149,14 @@ public class MainActivity extends ComponentActivity
             mDisconnectedScreenShowPending = false;
             mDisconnectedScreenDelayElapsed = true;
             updateDisconnectedScreen();
+            if (mDesktopStartDue && isShowingDisconnectedScreen())
+                startDesktop();
         }
     };
+    // Opening the app starts the desktop once. Cleared as soon as one is connected, so that a desktop the
+    // user closes on purpose stays closed until the app is opened again.
+    private boolean mDesktopStartDue = false;
+    private final Runnable mGiveUpDesktopStart = () -> DesktopStart.setRunning(false);
     // Check the existing native connection flag only while the activity is resumed.
     private final Runnable mCheckConnection = new Runnable() {
         @Override public void run() {
@@ -542,6 +549,7 @@ public class MainActivity extends ComponentActivity
         content.addView(root, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         mDisconnectedScreen = DisconnectedScreenKt.createDisconnectedScreen(this,
+                DesktopStarter.isConfigured() ? this::startDesktop : null,
                 () -> startActivity(new Intent(this, SettingsActivity.class)),
                 this::openUserGuide,
                 this::finish);
@@ -585,6 +593,15 @@ public class MainActivity extends ComponentActivity
         virtualTouchpad = new VirtualTouchpad(this);
         virtualTouchpad.setAccelStrength(prefs.getFloat(KEY_MOUSE_ACCEL, 1.0f));
         reloadPointerCapturePreferences();
+    }
+
+    private void startDesktop() {
+        mDesktopStartDue = false;
+        if (!DesktopStarter.start(this))
+            return;
+        DesktopStart.setRunning(true);
+        mRoot.removeCallbacks(mGiveUpDesktopStart);
+        mRoot.postDelayed(mGiveUpDesktopStart, DESKTOP_START_TIMEOUT_MS);
     }
 
     private void openUserGuide() {
@@ -639,6 +656,11 @@ public class MainActivity extends ComponentActivity
             mRoot.removeCallbacks(mShowDisconnectedScreen);
             mDisconnectedScreenShowPending = false;
             mDisconnectedScreenDelayElapsed = false;
+            if (Native.nativeIsConnected()) {
+                mDesktopStartDue = false;
+                mRoot.removeCallbacks(mGiveUpDesktopStart);
+                DesktopStart.setRunning(false);
+            }
             if (isShowingDisconnectedScreen())
                 setDisconnectedScreenVisible(false);
             return;
@@ -1159,6 +1181,7 @@ public class MainActivity extends ComponentActivity
     @Override
     protected void onStart() {
         super.onStart();
+        mDesktopStartDue = true;
         // Visible again but possibly not resumed (another window holds the focus).
         requestMediaAudioFocus();
         registerDisplayListenerIfNeeded();
