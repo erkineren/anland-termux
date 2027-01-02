@@ -438,7 +438,8 @@ public class MainActivity extends ComponentActivity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getSystemService(InputManager.class).registerInputDeviceListener(mPointerDevices, null);
-        mBatteryFile.start(this);
+        mBatteryState.start(this);
+        mNetworkState.start(this);
         sDesktopLink.setListener(mDesktopListener);
         mHudEditorRequested = ACTION_EDIT_HUD.equals(getIntent().getAction());
 
@@ -1289,7 +1290,8 @@ public class MainActivity extends ComponentActivity
         if (sInstance == this)
             sInstance = null;
         getSystemService(InputManager.class).unregisterInputDeviceListener(mPointerDevices);
-        mBatteryFile.stop(this);
+        mBatteryState.stop(this);
+        mNetworkState.stop(this);
         sDesktopLink.setListener(null);
         super.onDestroy();
     }
@@ -1986,7 +1988,8 @@ public class MainActivity extends ComponentActivity
 
     private final DesktopPointer mPointer = new DesktopPointer();
     private final Pen mPen = new Pen(sDesktopLink);
-    private final BatteryFile mBatteryFile = new BatteryFile();
+    private final BatteryState mBatteryState = new BatteryState();
+    private final NetworkState mNetworkState = new NetworkState();
 
     boolean isPointerInterceptReady() {
         // Everything the mouse should reach besides the desktop needs the normal way through Android.
