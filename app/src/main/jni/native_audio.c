@@ -47,6 +47,9 @@ struct audio_bridge {
      * that message never set capture_announced and get the microphone all the time. */
     volatile bool capture_announced;
     volatile bool capture_wanted;
+    /* The capture thread sleeps here until something about the microphone changes. */
+    pthread_mutex_t cap_lock;
+    pthread_cond_t  cap_cond;
 
     /* The live connection. Set by audio_set_ctx() from the render thread, read by
      * the audio threads -- same lightweight convention as the event thread's
@@ -98,6 +101,8 @@ struct audio_bridge {
 
 static struct audio_bridge g = {
     .play_lock = PTHREAD_MUTEX_INITIALIZER,
+    .cap_lock = PTHREAD_MUTEX_INITIALIZER,
+    .cap_cond = PTHREAD_COND_INITIALIZER,
 };
 
 static int current_fd(struct audio_bridge *b)
@@ -111,6 +116,26 @@ static uint64_t now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static void cap_wake(struct audio_bridge *b)
+{
+    pthread_mutex_lock(&b->cap_lock);
+    pthread_cond_signal(&b->cap_cond);
+    pthread_mutex_unlock(&b->cap_lock);
+}
+
+/* Until cap_wake(). The timeout covers a change between the check and the wait. */
+static void cap_sleep(struct audio_bridge *b, long ms)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += ms * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&b->cap_lock);
+    pthread_cond_timedwait(&b->cap_cond, &b->cap_lock, &until);
+    pthread_mutex_unlock(&b->cap_lock);
 }
 
 /* ---- playback ring helpers ---- */
@@ -595,6 +620,7 @@ static void *play_thread_func(void *arg)
             memcpy(&active, b->rx + sizeof(h), sizeof(active));
             b->capture_wanted = active != 0;
             b->capture_announced = true;
+            cap_wake(b);
             LOGI("desktop %s the microphone", active ? "uses" : "released");
             continue;
         }
@@ -665,14 +691,14 @@ static void *cap_thread_func(void *arg)
             /* Closed, not only stopped: Android then hides its microphone indicator
              * and the codec can sleep. */
             close_rec_stream(b);
-            usleep(20000);
+            cap_sleep(b, 500);
             continue;
         }
         if (!b->rec) {
             stalled = 0;
             if (!open_rec_stream(b) || AAudioStream_requestStart(b->rec) != AAUDIO_OK) {
                 close_rec_stream(b);
-                usleep(500000);
+                cap_sleep(b, 500);
                 continue;
             }
         }
@@ -702,7 +728,7 @@ static void *cap_thread_func(void *arg)
                 LOGE("microphone gave no data (%s), reopening",
                      got < 0 ? AAudio_convertResultToText(got) : "timeout");
                 close_rec_stream(b);
-                usleep(200000);
+                cap_sleep(b, 200);
             }
             continue;
         }
@@ -759,6 +785,7 @@ void audio_stop(void)
     if (!b->running)
         return;
     b->running = false;
+    cap_wake(b);
     pthread_join(b->play_thread, NULL);
     pthread_join(b->cap_thread, NULL);
 
@@ -776,12 +803,14 @@ void audio_stop(void)
 void audio_set_ctx(display_ctx *ctx)
 {
     g.ctx = ctx;
+    cap_wake(&g);
 }
 
 void audio_set_mic_enabled(int enabled)
 {
     struct audio_bridge *b = &g;
     b->mic_enabled = enabled != 0;
+    cap_wake(b);
     LOGI("mic %s", b->mic_enabled ? "enabled" : "disabled");
 }
 

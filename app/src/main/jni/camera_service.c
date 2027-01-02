@@ -70,6 +70,11 @@ static struct camera_state {
 
     /* Per-camera capture pipeline (NULL when not recording). */
     pthread_mutex_t cap_lock[MAX_CAMERAS];   /* guard start/stop races */
+    /* What the producer asked for. The io thread keeps trying until it has it: Android can
+     * take a camera away at any time, or refuse one while another is still open. */
+    bool            wanted[MAX_CAMERAS];
+    int             want_w[MAX_CAMERAS], want_h[MAX_CAMERAS];
+    volatile bool   lost[MAX_CAMERAS];       /* set by the device callbacks */
     ACameraDevice               *device[MAX_CAMERAS];
     ACameraCaptureSession       *session[MAX_CAMERAS];
     AImageReader                *reader[MAX_CAMERAS];
@@ -313,12 +318,14 @@ static void on_device_disconnected(void *context, ACameraDevice *dev)
 {
     (void)dev;
     LOGE("camera %d disconnected", (int)(intptr_t)context);
+    g_camera.lost[(int)(intptr_t)context] = true;
 }
 
 static void on_device_error(void *context, ACameraDevice *dev, int error)
 {
     (void)dev;
     LOGE("camera %d device error=%d", (int)(intptr_t)context, error);
+    g_camera.lost[(int)(intptr_t)context] = true;
 }
 
 static void on_session_closed(void *context, ACameraCaptureSession *s)
@@ -490,6 +497,10 @@ static void cam_start_recording(int id, int w, int h)
     if (id < 0 || id >= g_camera.num_cameras)
         return;
     pthread_mutex_lock(&g_camera.cap_lock[id]);
+    g_camera.wanted[id] = true;
+    g_camera.want_w[id] = w;
+    g_camera.want_h[id] = h;
+    g_camera.lost[id] = false;
     cam_start_locked(id, w, h);
     pthread_mutex_unlock(&g_camera.cap_lock[id]);
 }
@@ -499,7 +510,18 @@ static void cam_stop_recording(int id)
     if (id < 0 || id >= g_camera.num_cameras)
         return;
     pthread_mutex_lock(&g_camera.cap_lock[id]);
+    g_camera.wanted[id] = false;
     cam_stop_locked(id);
+    pthread_mutex_unlock(&g_camera.cap_lock[id]);
+}
+
+static void cam_restore(int id)
+{
+    pthread_mutex_lock(&g_camera.cap_lock[id]);
+    if (g_camera.wanted[id] && (g_camera.lost[id] || !g_camera.device[id])) {
+        g_camera.lost[id] = false;
+        cam_start_locked(id, g_camera.want_w[id], g_camera.want_h[id]);
+    }
     pthread_mutex_unlock(&g_camera.cap_lock[id]);
 }
 
@@ -601,6 +623,7 @@ static void *io_thread_func(void *arg)
 
     const int n = g_camera.num_cameras;
     struct pollfd pfds[1 + MAX_CAMERAS];
+    time_t restored = 0;
 
     while (g_camera.running) {
         pfds[0].fd = g_camera.ctrl_local;
@@ -611,6 +634,13 @@ static void *io_thread_func(void *arg)
         }
 
         int r = poll(pfds, 1 + n, 500);
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec != restored) {   /* once a second */
+            restored = now.tv_sec;
+            for (int i = 0; i < n; i++)
+                cam_restore(i);
+        }
         if (r <= 0)
             continue;
 
