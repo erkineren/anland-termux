@@ -1779,6 +1779,14 @@ public class MainActivity extends ComponentActivity
         if (handleSoftKeyboardToggleKey(event))
             return true;
 
+        String lenovoAction = LenovoKeys.action(event.getKeyCode());
+        if (lenovoAction != null) {
+            if (lenovoAction.isEmpty()) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+                sDesktopLink.action(lenovoAction);
+            return true;
+        }
+
         // Some tablet keyboard layouts expose their physical Esc key as
         // Android Back (Linux KEY_BACK / Browser Back). Convert it only on
         // the accessibility-interception path so the normal Android Back and

@@ -208,12 +208,12 @@ final class KeyTranslator {
                 return;
             case C:
             case V:
-                if (control && code == V) {
-                    withoutControl(() -> tap(META, V)); // the clipboard history
+                if (control) {
+                    withoutControl(() -> tap(META, code)); // what Wispr Flow has written last
                     return;
                 }
                 // These windows contain a terminal, where Control-C would interrupt and Control-V would not paste.
-                if (!isEditor(window) || option || control || !shifts.isEmpty()) break;
+                if (!isEditor(window) || option || !shifts.isEmpty()) break;
                 press(code, code == C ? CTRL : SHIFT, INSERT);
                 return;
             case MINUS:
@@ -269,6 +269,10 @@ final class KeyTranslator {
                     return true;
                 }
                 return typeThirdSign(code);
+            case M:
+                if (control) return false;
+                press(code, META, code); // the Notetaker of Wispr Flow, µ on a keyboard without it
+                return true;
             default:
                 return !control && typeThirdSign(code);
         }
