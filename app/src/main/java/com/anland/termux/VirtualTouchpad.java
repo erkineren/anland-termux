@@ -143,7 +143,7 @@ public final class VirtualTouchpad {
                         Native.nativeSendMouseButton(0x110, true);
                         mouseX = clamp(mouseX, 0, screenWidth);
                         mouseY = clamp(mouseY, 0, screenHeight);
-                        Native.nativeSendMouseMotion(mouseX, mouseY, 0f, 0f);
+                        DesktopPointer.move(mouseX, mouseY, 0f, 0f, System.nanoTime());
                         resetSmoothing();
                         break;
                     }
@@ -167,7 +167,7 @@ public final class VirtualTouchpad {
                         float moveY = smoothDy * dynamicScale;
                         mouseX = clamp(mouseX + moveX, 0, screenWidth);
                         mouseY = clamp(mouseY + moveY, 0, screenHeight);
-                        Native.nativeSendMouseMotion(mouseX, mouseY, 0f, 0f);
+                        DesktopPointer.move(mouseX, mouseY, 0f, 0f, System.nanoTime());
                     }
 
                     lastX1 = x;

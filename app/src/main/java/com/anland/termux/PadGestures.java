@@ -22,8 +22,6 @@ final class PadGestures {
     static final int MULTI_FINGER_SWIPE = 4;
     static final int PINCH = 5;
 
-    /** From finger travel in display pixels to wl_pointer axis units. */
-    static final float SCROLL_GAIN = 0.5f;
     /** A short, fast and clearly horizontal swipe means back or forward, anything slower is panning. */
     private static final float HISTORY_MIN_SPEED_DP = 700f, HISTORY_MIN_DISTANCE_DP = 45f, HISTORY_STRAIGHTNESS = 3f;
     private static final long HISTORY_MAX_MS = 450;
@@ -33,7 +31,7 @@ final class PadGestures {
     private final Host host;
     private final DesktopLink link;
     private final float density;
-    private final ScrollMomentum momentum;
+    private final TouchpadScroll scroll;
     private VelocityTracker velocity;
     private int kind;
     private int fingers;
@@ -44,12 +42,12 @@ final class PadGestures {
         this.host = host;
         this.link = link;
         this.density = density;
-        this.momentum = new ScrollMomentum(this::scrollBy);
+        this.scroll = new TouchpadScroll(this::scrollBy);
     }
 
     /** Handles the event and returns true if it is part of a touchpad gesture. */
     boolean handle(MotionEvent e) {
-        if (momentum.swallowsTap(e))
+        if (scroll.swallowsTap(e))
             return true;
         int classification = e.getClassification();
         if (classification != TWO_FINGER_SWIPE && classification != MULTI_FINGER_SWIPE && classification != PINCH)
@@ -79,7 +77,9 @@ final class PadGestures {
         travelX = travelY = 0;
         velocity = VelocityTracker.obtain();
         velocity.addMovement(e);
-        if (kind == MULTI_FINGER_SWIPE) {
+        if (kind == TWO_FINGER_SWIPE) {
+            scroll.begin(e.getEventTimeNanos());
+        } else if (kind == MULTI_FINGER_SWIPE) {
             fingers = Math.round(e.getAxisValue(AXIS_SWIPE_FINGER_COUNT));
             link.swipeBegin();
         } else if (kind == PINCH) {
@@ -96,8 +96,8 @@ final class PadGestures {
         travelX += dx;
         travelY += dy;
         if (kind == TWO_FINGER_SWIPE) {
-            momentum.forgetTapGuard();
-            scrollBy(-dx, -dy);
+            scroll.forgetTapGuard();
+            scroll.move(-dx, -dy, e.getEventTimeNanos());
         } else if (kind == MULTI_FINGER_SWIPE) {
             if (!leavingDesktop()) link.swipeUpdate(dx, dy);
         } else {
@@ -117,8 +117,12 @@ final class PadGestures {
                     && Math.abs(travelX) > HISTORY_MIN_DISTANCE_DP * density
                     && Math.abs(travelX) > Math.abs(travelY) * HISTORY_STRAIGHTNESS
                     && e.getEventTime() - e.getDownTime() < HISTORY_MAX_MS;
-            if (history) host.historyKey(speedX > 0);
-            else momentum.fling(-speedX, -speedY);
+            if (history) {
+                scroll.cancel();
+                host.historyKey(speedX > 0);
+            } else {
+                scroll.end(e.getEventTimeNanos());
+            }
         } else if (kind == MULTI_FINGER_SWIPE) {
             if (leavingDesktop()) {
                 link.swipeCancel();
@@ -133,7 +137,8 @@ final class PadGestures {
     }
 
     private void cancel() {
-        if (kind == MULTI_FINGER_SWIPE) link.swipeCancel();
+        if (kind == TWO_FINGER_SWIPE) scroll.cancel();
+        else if (kind == MULTI_FINGER_SWIPE) link.swipeCancel();
         else if (kind == PINCH) link.pinchEnd();
         finish();
     }
@@ -154,7 +159,7 @@ final class PadGestures {
     }
 
     private void scrollBy(float distanceX, float distanceY) {
-        if (distanceY != 0) host.scroll(0, distanceY * SCROLL_GAIN);
-        if (distanceX != 0) host.scroll(1, distanceX * SCROLL_GAIN);
+        if (distanceY != 0) host.scroll(0, distanceY);
+        if (distanceX != 0) host.scroll(1, distanceX);
     }
 }

@@ -412,4 +412,5 @@
     <string name="pc_keyboard_group_navigation">Ins / Del / Home / End / PgUp / PgDn</string>
     <string name="pc_keyboard_group_arrows">Arrow keys</string>
     <string name="pc_keyboard_percent">%1$d%%</string>
+    <string name="hand_over_failed">No Android app opens this file</string>
 </resources>

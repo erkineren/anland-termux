@@ -413,6 +413,10 @@ public final class SystemIME {
             retryShow(requestId, attempt);
     }
 
+    void showSystemKeyboard(boolean visible) {
+        if (isImeVisible() != visible) toggleSystemKeyboard();
+    }
+
     // Toggle the system IME (soft keyboard). Driven by the ⌨ bar key tap and the
     // user-bound hardware keycode.
     void toggleSystemKeyboard() {

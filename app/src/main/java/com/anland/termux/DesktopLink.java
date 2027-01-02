@@ -12,6 +12,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * Talks to the "padlink" plugin inside KWin. Gestures and stylus events go out, the name of the
@@ -27,6 +28,16 @@ final class DesktopLink {
     private OutputStream output;
     private volatile boolean connected;
     private volatile String activeWindow = "";
+    private volatile Listener listener;
+
+    interface Listener {
+        /** Plasma's power settings want the display off, or somebody uses the desktop again. On the main thread. */
+        void onDisplayWanted(boolean on);
+        /** Somebody has touched a text field and there is no keyboard, or has left it. */
+        void onKeyboardWanted(boolean wanted);
+        /** A new desktop knows nothing about the tablet yet. */
+        void onDesktopConnected();
+    }
 
     DesktopLink() {
         HandlerThread thread = new HandlerThread("desktop-link");
@@ -37,6 +48,11 @@ final class DesktopLink {
 
     boolean isConnected() {
         return connected;
+    }
+
+    void setListener(Listener listener) {
+        this.listener = listener;
+        if (listener != null && connected) tell(Listener::onDesktopConnected);
     }
 
     /** Application id of the active window, for example "org.kde.konsole". */
@@ -55,6 +71,8 @@ final class DesktopLink {
         send(String.format(Locale.ROOT, "T%c %.2f %.2f %.4f %.1f %.1f %d", kind, x, y, pressure, tiltX, tiltY, tip ? 1 : 0));
     }
     void penButton(int button, boolean pressed) { send("TB " + button + ' ' + (pressed ? 1 : 0)); }
+    void keyboardAttached(boolean attached) { send("K " + (attached ? 1 : 0)); }
+    void keyboardHeight(float shareOfScreen) { send(String.format(Locale.ROOT, "Y %.4f", shareOfScreen)); }
     void action(String name) { send("A " + name); }
 
     private void send(String line) {
@@ -71,14 +89,19 @@ final class DesktopLink {
     }
 
     private void connect() {
+        LocalSocket candidate = new LocalSocket();
         try {
-            LocalSocket candidate = new LocalSocket();
             candidate.connect(new LocalSocketAddress(SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
             socket = candidate;
             output = candidate.getOutputStream();
             connected = true;
+            tell(Listener::onDesktopConnected);
             new Thread(() -> listen(candidate), "desktop-link-reader").start();
         } catch (IOException e) {
+            try {
+                candidate.close();
+            } catch (IOException ignored) {
+            }
             writer.postDelayed(this::connect, RETRY_MS);
         }
     }
@@ -86,12 +109,21 @@ final class DesktopLink {
     private void listen(LocalSocket source) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source.getInputStream(), StandardCharsets.UTF_8))) {
             for (String line; (line = reader.readLine()) != null; ) {
+                boolean on = line.endsWith(" 1");
                 if (line.startsWith("W ")) activeWindow = line.substring(2);
+                else if (line.startsWith("D ")) tell(l -> l.onDisplayWanted(on));
+                else if (line.startsWith("I ")) tell(l -> l.onKeyboardWanted(on));
             }
         } catch (IOException ignored) {
         }
         writer.post(() -> {
             if (socket == source) disconnect();
+        });
+    }
+
+    private void tell(Consumer<Listener> message) {
+        main.post(() -> {
+            if (listener != null) message.accept(listener);
         });
     }
 

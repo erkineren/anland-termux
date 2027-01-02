@@ -100,6 +100,7 @@ public class KeyInterceptor extends AccessibilityService {
 
     public static void releaseCapture() {
         handler.removeCallbacks(disableImmediatelyCallback);
+        if (self != null) self.capturePointer(false);
         disableImmediately();
     }
 
@@ -175,6 +176,11 @@ public class KeyInterceptor extends AccessibilityService {
         return ret;
     }
 
+    /** Fingerprint and face still open the tablet afterwards. */
+    static boolean lockScreen() {
+        return self != null && self.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+    }
+
     private boolean pointerCaptured = false;
 
     /**
@@ -194,7 +200,7 @@ public class KeyInterceptor extends AccessibilityService {
     @Override
     public void onMotionEvent(MotionEvent event) {
         MainActivity instance = getMainActivity();
-        if (instance != null) instance.handlePointerDevice(event);
+        if (instance != null) instance.handleInterceptedPointer(event);
     }
 
     @Override

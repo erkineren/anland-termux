@@ -412,4 +412,5 @@
     <string name="pc_keyboard_group_navigation">Ins / Del / Home / End / PgUp / PgDn</string>
     <string name="pc_keyboard_group_arrows">方向键</string>
     <string name="pc_keyboard_percent">%1$d%%</string>
+    <string name="hand_over_failed">没有可以打开此文件的应用</string>
 </resources>

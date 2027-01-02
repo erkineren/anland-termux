@@ -17,6 +17,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.content.SharedPreferences;
+import android.hardware.input.InputManager;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -138,6 +139,7 @@ public class MainActivity extends ComponentActivity
     // System soft-keyboard bridge: hidden input, text forwarding and toggle.
     private SystemIME systemIme;
     private int mImeBottom = 0;   // last IME bottom inset
+    private int mCoveredHeight = 0;
     private int mBarHeight = 0;   // extra-keys bar height in px
     private ExtraKeysBar extraKeysBar;
     private FrameLayout mRoot;    // content root, host of the extra-keys bar
@@ -199,7 +201,9 @@ public class MainActivity extends ComponentActivity
     private PadGestures mPad;
     private final KeyTranslator mKeys = new KeyTranslator(new KeyTranslator.Sink() {
         @Override public void key(int code, boolean down) { Native.nativeSendKey(down ? 0 : 1, code); }
-        @Override public void action(String name) { sDesktopLink.action(name); }
+        @Override public void action(String name) {
+            if (!name.equals("lock") || !KeyInterceptor.lockScreen()) sDesktopLink.action(name);
+        }
         @Override public String activeWindow() { return sDesktopLink.activeWindow(); }
     });
 
@@ -298,6 +302,7 @@ public class MainActivity extends ComponentActivity
             mAccessibilityCaptureReleased = false;
         else {
             forgetCursorHidden();
+            releaseAllMouseButtons();
             mKeys.releaseAll();
         }
         KeyInterceptor.recheck();
@@ -419,6 +424,7 @@ public class MainActivity extends ComponentActivity
         applyCameraState();
         stopNative();
         applyConnectionConfig();
+        Native.nativeShowPointer(DesktopPointer.isSupported());
         Native.nativeStart(surfaceView.getHolder().getSurface(), clipboard);
         mNativeRunning = true;
         pushRefreshRate();
@@ -430,6 +436,9 @@ public class MainActivity extends ComponentActivity
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getSystemService(InputManager.class).registerInputDeviceListener(mPointerDevices, null);
+        mBatteryFile.start(this);
+        sDesktopLink.setListener(mDesktopListener);
         mHudEditorRequested = ACTION_EDIT_HUD.equals(getIntent().getAction());
 
         setupMediaAudio();
@@ -687,6 +696,9 @@ public class MainActivity extends ComponentActivity
             setIntent(intent);
             mHudEditorRequested = true;
             beginHudEditing();
+        } else if (isShowingDisconnectedScreen()) {
+            mDesktopStartDue = true;
+            mRoot.post(mShowDisconnectedScreen);
         }
         // A launcher restarting the daemon re-sends the intent, and the activity is
         // not necessarily resumed afterwards.
@@ -1092,6 +1104,7 @@ public class MainActivity extends ComponentActivity
         float brightness = Math.max(0.02f, Math.min(1.0f, current + delta));
         prefs.edit().putFloat(KEY_WINDOW_BRIGHTNESS, brightness).apply();
         setWindowBrightness(brightness);
+        sDesktopLink.action("brightness " + Math.round(brightness * 100));
     }
 
     private float readSystemWindowBrightness() {
@@ -1181,6 +1194,9 @@ public class MainActivity extends ComponentActivity
     @Override
     protected void onStart() {
         super.onStart();
+        AndroidOverlays.hide(this);
+        switchDisplay(true);
+        sDesktopLink.action("wake");
         mDesktopStartDue = true;
         // Visible again but possibly not resumed (another window holds the focus).
         requestMediaAudioFocus();
@@ -1197,6 +1213,7 @@ public class MainActivity extends ComponentActivity
     @Override
     protected void onStop() {
         super.onStop();
+        AndroidOverlays.restore(this);
         mRoot.removeCallbacks(mCheckConnection);
         unregisterDisplayListenerIfNeeded();
         if (!mPipTransitionPending && !isInPictureInPictureMode())
@@ -1269,6 +1286,9 @@ public class MainActivity extends ComponentActivity
         }
         if (sInstance == this)
             sInstance = null;
+        getSystemService(InputManager.class).unregisterInputDeviceListener(mPointerDevices);
+        mBatteryFile.stop(this);
+        sDesktopLink.setListener(null);
         super.onDestroy();
     }
 
@@ -1364,10 +1384,12 @@ public class MainActivity extends ComponentActivity
         viewWidth = width;
         viewHeight = height;
         surfaceReady = true;
+        mPointer.attach(surfaceView);
         // Same ordering guarantee as onResume: camera service settled before connect.
         applyCameraState();
         stopNative();
         applyConnectionConfig();
+        Native.nativeShowPointer(DesktopPointer.isSupported());
         Native.nativeStart(holder.getSurface(), clipboard);
         mNativeRunning = true;
         pushRefreshRate();
@@ -1379,6 +1401,7 @@ public class MainActivity extends ComponentActivity
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+        mPointer.detach();
         releaseAllMouseButtons();
         resetCapturedTouchpadGesture();
         stopNative();
@@ -1445,6 +1468,12 @@ public class MainActivity extends ComponentActivity
         }
         if (extraKeysBar != null)
             extraKeysBar.setTranslationY(-mImeBottom);
+        // The desktop keeps its size and makes room in the window that is being typed into.
+        int covered = mKeyboardFloating && mImeBottom > 0 ? mImeBottom + barH : 0;
+        if (covered != mCoveredHeight && mRoot.getHeight() > 0) {
+            mCoveredHeight = covered;
+            sDesktopLink.keyboardHeight(covered / (float) mRoot.getHeight());
+        }
     }
 
     private void refreshHudOverlay() {
@@ -1486,6 +1515,7 @@ public class MainActivity extends ComponentActivity
         extraKeysBar.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible) extraKeysBar.reset();
         relayout();
+        KeyInterceptor.recheck();
     }
 
     // Construct the extra-keys bar from the user's saved JSON layout and add it to
@@ -1532,6 +1562,7 @@ public class MainActivity extends ComponentActivity
                 imm.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(), 0);
             }
         }
+        KeyInterceptor.recheck();
     }
 
     // Replace the bar with a freshly-parsed one after the user edits the layout in
@@ -1622,6 +1653,15 @@ public class MainActivity extends ComponentActivity
     public boolean onGenericMotionEvent(MotionEvent event) {
         if (isHudEditing() || isShowingDisconnectedScreen())
             return super.onGenericMotionEvent(event);
+        if (Pen.isPen(event) && event.isFromSource(InputDevice.SOURCE_STYLUS)) {
+            surfaceView.getLocationInWindow(mSurfaceLocationInWindow);
+            event.offsetLocation(-mSurfaceLocationInWindow[0], -mSurfaceLocationInWindow[1]);
+            try {
+                if (mPen.handle(event, capturedPointerScaleX(), capturedPointerScaleY())) return true;
+            } finally {
+                event.offsetLocation(mSurfaceLocationInWindow[0], mSurfaceLocationInWindow[1]);
+            }
+        }
         if (isMouseEvent(event)) {
             if (!mAndroidCursorHidden && hasWindowFocus() && !mRoot.getHandler().hasCallbacks(mMarkCursorHidden))
                 mRoot.postDelayed(mMarkCursorHidden, CURSOR_HIDE_DELAY_MS);
@@ -1904,8 +1944,61 @@ public class MainActivity extends ComponentActivity
         KeyInterceptor.recheck();
     };
 
+    // A keyboard cover that is attached again brings a new touchpad, for which Android shows its cursor anew.
+    private final InputManager.InputDeviceListener mPointerDevices = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) {
+            hideCursorAgain(id);
+            sDesktopLink.keyboardAttached(isKeyboardAttached());
+        }
+        @Override public void onInputDeviceChanged(int id) { hideCursorAgain(id); }
+        @Override public void onInputDeviceRemoved(int id) { sDesktopLink.keyboardAttached(isKeyboardAttached()); }
+
+        private void hideCursorAgain(int id) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device == null || !device.supportsSource(InputDevice.SOURCE_MOUSE)) return;
+            forgetCursorHidden();
+            setupCursorHiding();
+            KeyInterceptor.recheck();
+        }
+    };
+
+    private final DesktopLink.Listener mDesktopListener = new DesktopLink.Listener() {
+        @Override public void onDisplayWanted(boolean on) { switchDisplay(on); }
+        @Override public void onKeyboardWanted(boolean wanted) { systemIme.showSystemKeyboard(wanted); }
+        @Override public void onDesktopConnected() { sDesktopLink.keyboardAttached(isKeyboardAttached()); }
+    };
+
+    private static boolean isKeyboardAttached() {
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual() && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
+        }
+        return false;
+    }
+
+    /** The desktop decides when its display goes off. Until then Android must not do it by itself. */
+    private void switchDisplay(boolean on) {
+        if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else if (!KeyInterceptor.lockScreen()) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    private final DesktopPointer mPointer = new DesktopPointer();
+    private final Pen mPen = new Pen(sDesktopLink);
+    private final BatteryFile mBatteryFile = new BatteryFile();
+
     boolean isPointerInterceptReady() {
-        return mAndroidCursorHidden && isAccessibilityInterceptEnabled();
+        // Everything the mouse should reach besides the desktop needs the normal way through Android.
+        return mAndroidCursorHidden && isAccessibilityInterceptEnabled() && !isInMultiWindowMode()
+                && virtualKeyboardView.getVisibility() != View.VISIBLE
+                && extraKeysBar.getVisibility() != View.VISIBLE
+                && mHudOverlay.getVisibility() != View.VISIBLE;
+    }
+
+    /** The accessibility service gets screen coordinates. */
+    void handleInterceptedPointer(MotionEvent event) {
+        surfaceView.getLocationOnScreen(mSurfaceLocationInWindow);
+        event.offsetLocation(-mSurfaceLocationInWindow[0], -mSurfaceLocationInWindow[1]);
+        handlePointerDevice(event);
     }
 
     private void forgetCursorHidden() {
@@ -1943,9 +2036,9 @@ public class MainActivity extends ComponentActivity
         mPointerX = event.getX() * scaleX;
         mPointerY = event.getY() * scaleY;
         mPointerPositionKnown = true;
-        Native.nativeSendMouseMotion(mPointerX, mPointerY,
+        DesktopPointer.move(mPointerX, mPointerY,
                 event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
-                event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
+                event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y), event.getEventTimeNanos());
     }
 
     private final class PadHost implements PadGestures.Host {
@@ -1983,7 +2076,7 @@ public class MainActivity extends ComponentActivity
         mPointerX = event.getX() * scaleX;
         mPointerY = event.getY() * scaleY;
         mPointerPositionKnown = true;
-        Native.nativeSendMouseMotion(mPointerX, mPointerY, dx, dy);
+        DesktopPointer.move(mPointerX, mPointerY, dx, dy, event.getEventTimeNanos());
 
         updateMouseButtons(event);
         return true;
@@ -2437,7 +2530,7 @@ public class MainActivity extends ComponentActivity
             ? customScreenHeight : capturedPointerViewHeight();
         mPointerX = clamp(mPointerX + dx, 0f, Math.max(0, outputWidth));
         mPointerY = clamp(mPointerY + dy, 0f, Math.max(0, outputHeight));
-        Native.nativeSendMouseMotion(mPointerX, mPointerY, dx, dy);
+        DesktopPointer.move(mPointerX, mPointerY, dx, dy, System.nanoTime());
     }
 
     private void transformCapturedPointerDelta(float x, float y, int source) {
@@ -2541,13 +2634,12 @@ public class MainActivity extends ComponentActivity
     }
 
     private void releaseAllMouseButtons() {
-        if (savedBS == 0)
-            return;
         for (int[] btn : BUTTON_MAP) {
             if ((savedBS & btn[0]) != 0)
                 Native.nativeSendMouseButton(btn[1], false);
         }
         savedBS = 0;
+        mKeys.afterClick();
     }
 
     private static float clamp(float value, float min, float max) {
@@ -2565,6 +2657,7 @@ public class MainActivity extends ComponentActivity
                        (float)customScreenWidth / viewWidth : 1.0f;
         float scaleY = (customScreenHeight > 0 && viewHeight > 0) ?
                        (float)customScreenHeight / viewHeight : 1.0f;
+        if (Pen.isPen(event) && mPen.handle(event, scaleX, scaleY)) return true;
 
         switch (action) {
             case MotionEvent.ACTION_DOWN:
