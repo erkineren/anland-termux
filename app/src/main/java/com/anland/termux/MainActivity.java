@@ -306,8 +306,9 @@ public class MainActivity extends ComponentActivity
             mKeys.releaseAll();
         }
         KeyInterceptor.recheck();
-        if (hasFocus && clipboard != null) {
-            clipboard.pushClipboard();
+        if (clipboard != null) {
+            if (hasFocus) clipboard.pushClipboard();
+            else if (isInMultiWindowMode()) clipboard.handToAndroid();
         }
     }
 
@@ -1180,6 +1181,7 @@ public class MainActivity extends ComponentActivity
     @Override
     protected void onPause() {
         super.onPause();
+        clipboard.handToAndroid();
         mRoot.removeCallbacks(mCheckConnection);
         cancelDisconnectedScreenDelay();
         if (surfaceView.hasPointerCapture())

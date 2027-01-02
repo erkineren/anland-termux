@@ -17,8 +17,10 @@ import java.nio.charset.StandardCharsets;
  */
 public final class Clipboard {
     private final Context context;
-    // Last text we pushed either way; used to skip the clipListener echo.
-    private String mLastSentClip = null;
+    // What Android's clipboard held when we last looked or wrote.
+    private String mAndroidText = null;
+    // Copied on the desktop and not handed to Android yet.
+    private String mDesktopText = null;
     private boolean mClipListening = false;
 
     Clipboard(Context context) {
@@ -28,27 +30,26 @@ public final class Clipboard {
     private final ClipboardManager.OnPrimaryClipChangedListener clipListener =
         () -> pushClipboard();
 
-    // Called from the native event thread to set clipboard text on Android.
-    public void nativeSetClipboardText(String text) {
-        ClipboardManager cm = context.getSystemService(ClipboardManager.class);
-        if (cm != null) {
-            mLastSentClip = text;  // 记录，clipListener 回环时会比对跳过
-            cm.setPrimaryClip(ClipData.newPlainText("anland", text));
-        }
+    /**
+     * Called from the native event thread. Android shows a preview over the desktop for every copy it learns about, so it
+     * learns about the last one when somebody goes there, see {@link #handToAndroid}.
+     */
+    public synchronized void nativeSetClipboardText(String text) {
+        mDesktopText = text;
     }
 
-    // Called from native C on exit_fallback to send initial clipboard sync.
-    public void nativeClipboardSync() {
+    /** The desktop goes to the background. */
+    synchronized void handToAndroid() {
         ClipboardManager cm = context.getSystemService(ClipboardManager.class);
-        if (cm == null) return;
-        ClipData clip = cm.getPrimaryClip();
-        if (clip != null && clip.getItemCount() > 0) {
-            CharSequence text = clip.getItemAt(0).getText();
-            if (text != null) {
-                mLastSentClip = text.toString();
-                Native.nativeSendClipboard(text.toString().getBytes(StandardCharsets.UTF_8));
-            }
-        }
+        if (cm == null || mDesktopText == null) return;
+        mAndroidText = mDesktopText;
+        mDesktopText = null;
+        cm.setPrimaryClip(ClipData.newPlainText("anland", mAndroidText));
+    }
+
+    // Called from native C on exit_fallback. The desktop still has what it got before.
+    public void nativeClipboardSync() {
+        pushClipboard();
     }
 
     // Called from native C: true = register clip listener, false = unregister.
@@ -66,20 +67,15 @@ public final class Clipboard {
         }
     }
 
-    // Push clipboard only if content actually changed.
-    public void pushClipboard() {
+    /** Tells the desktop what has been copied on the Android side since the last time. */
+    public synchronized void pushClipboard() {
         ClipboardManager cm = context.getSystemService(ClipboardManager.class);
         if (cm == null) return;
         ClipData clip = cm.getPrimaryClip();
-        if (clip != null && clip.getItemCount() > 0) {
-            CharSequence text = clip.getItemAt(0).getText();
-            if (text != null) {
-                String clipText = text.toString();
-                if (!clipText.equals(mLastSentClip)) {
-                    mLastSentClip = clipText;
-                    Native.nativeSendClipboard(clipText.getBytes(StandardCharsets.UTF_8));
-                }
-            }
-        }
+        CharSequence text = clip != null && clip.getItemCount() > 0 ? clip.getItemAt(0).getText() : null;
+        if (text == null || text.toString().equals(mAndroidText)) return;
+        mAndroidText = text.toString();
+        mDesktopText = null;
+        Native.nativeSendClipboard(mAndroidText.getBytes(StandardCharsets.UTF_8));
     }
 }
