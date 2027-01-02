@@ -302,9 +302,10 @@ public class MainActivity extends ComponentActivity
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus)
+        if (hasFocus) {
             mAccessibilityCaptureReleased = false;
-        else {
+            tellLook(); // the quick settings were open
+        } else {
             forgetCursorHidden();
             releaseAllMouseButtons();
             mKeys.releaseAll();
