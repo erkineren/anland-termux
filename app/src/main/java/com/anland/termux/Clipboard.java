@@ -35,7 +35,7 @@ public final class Clipboard {
      * learns about the last one when somebody goes there, see {@link #handToAndroid}.
      */
     public synchronized void nativeSetClipboardText(String text) {
-        mDesktopText = text;
+        mDesktopText = text.equals(mAndroidText) ? null : text;
     }
 
     /** The desktop goes to the background. */

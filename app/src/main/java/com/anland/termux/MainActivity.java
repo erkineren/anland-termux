@@ -27,6 +27,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.util.SparseArray;
@@ -67,6 +68,7 @@ public class MainActivity extends ComponentActivity
             "https://github.com/lfdevs/anland-termux/blob/main/docs/user-guide.md";
     private static final int CONNECTION_CHECK_INTERVAL_MS = 200;
     private static final int DISCONNECTED_SCREEN_DELAY_MS = 1500;
+    private static final int LASTING_CONNECTION_MS = 3000;
     private static final long DESKTOP_START_TIMEOUT_MS = 30000;
 
     private SurfaceView surfaceView;
@@ -158,6 +160,7 @@ public class MainActivity extends ComponentActivity
     // Opening the app starts the desktop once. Cleared as soon as one is connected, so that a desktop the
     // user closes on purpose stays closed until the app is opened again.
     private boolean mDesktopStartDue = false;
+    private long mConnectedSince = 0;
     private final Runnable mGiveUpDesktopStart = () -> DesktopStart.setRunning(false);
     // Check the existing native connection flag only while the activity is resumed.
     private final Runnable mCheckConnection = new Runnable() {
@@ -668,7 +671,10 @@ public class MainActivity extends ComponentActivity
             mDisconnectedScreenShowPending = false;
             mDisconnectedScreenDelayElapsed = false;
             if (Native.nativeIsConnected()) {
-                mDesktopStartDue = false;
+                long now = SystemClock.uptimeMillis();
+                if (mConnectedSince == 0) mConnectedSince = now;
+                // For a moment it can still be the last desktop on its way out.
+                if (now - mConnectedSince > LASTING_CONNECTION_MS) mDesktopStartDue = false;
                 mRoot.removeCallbacks(mGiveUpDesktopStart);
                 DesktopStart.setRunning(false);
             }
@@ -677,6 +683,7 @@ public class MainActivity extends ComponentActivity
             return;
         }
 
+        mConnectedSince = 0;
         if (!mDisconnectedScreenDelayElapsed) {
             if (!mDisconnectedScreenShowPending) {
                 mDisconnectedScreenShowPending = true;
