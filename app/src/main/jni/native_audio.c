@@ -28,6 +28,7 @@
 #define MIC_MAX_FRAMES     1024   /* upper bound on frames per mic read */
 #define MIC_READ_TIMEOUT_MS 100
 #define MIC_STALL_READS    10     /* reads without data before the stream is reopened */
+#define ANNOUNCE_WAIT_MS 5000
 #define PLAY_POLL_MS       100
 #define PLAY_RING_MS       160
 #define PLAY_RING_MIN      (32 * 1024)
@@ -44,8 +45,10 @@ struct audio_bridge {
     volatile bool running;
     volatile bool mic_enabled;
     /* The producer says when something records (AUDIO_MSG_CAPTURE). Producers without
-     * that message never set capture_announced and get the microphone all the time. */
+     * that message never set capture_announced and get the microphone all the time, but only after
+     * ANNOUNCE_WAIT_MS: Android shows its microphone sign for the shortest recording. */
     volatile bool capture_announced;
+    volatile uint64_t connected_ms;      /* 0 without a connection */
     volatile bool capture_wanted;
     /* The capture thread sleeps here until something about the microphone changes. */
     pthread_mutex_t cap_lock;
@@ -572,6 +575,7 @@ static void *play_thread_func(void *arg)
             had_fd = false;
             last_fd = fd;
             b->capture_wanted = false;   /* a new connection announces it again */
+            b->connected_ms = fd >= 0 ? now_ms() : 0;
         }
 
         if (fd < 0) {
@@ -673,7 +677,11 @@ static bool open_rec_stream(struct audio_bridge *b)
 
 static bool capture_needed(struct audio_bridge *b, int fd)
 {
-    return b->mic_enabled && fd >= 0 && (b->capture_wanted || !b->capture_announced);
+    if (!b->mic_enabled || fd < 0)
+        return false;
+    if (b->capture_announced)
+        return b->capture_wanted;
+    return b->connected_ms && now_ms() - b->connected_ms > ANNOUNCE_WAIT_MS;
 }
 
 static void *cap_thread_func(void *arg)
