@@ -35,6 +35,8 @@ final class DesktopLink {
         void onDisplayWanted(boolean on);
         /** Somebody has touched a text field and there is no keyboard, or has left it. */
         void onKeyboardWanted(boolean wanted);
+        /** The dictation program: 0 is not running, 1 is ready, 2 is listening. */
+        void onDictation(int state);
         /** A new desktop knows nothing about the tablet yet. */
         void onDesktopConnected();
     }
@@ -108,11 +110,13 @@ final class DesktopLink {
 
     private void listen(LocalSocket source) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(source.getInputStream(), StandardCharsets.UTF_8))) {
-            for (String line; (line = reader.readLine()) != null; ) {
+            for (String next; (next = reader.readLine()) != null; ) {
+                String line = next;
                 boolean on = line.endsWith(" 1");
                 if (line.startsWith("W ")) activeWindow = line.substring(2);
                 else if (line.startsWith("D ")) tell(l -> l.onDisplayWanted(on));
                 else if (line.startsWith("I ")) tell(l -> l.onKeyboardWanted(on));
+                else if (line.startsWith("L ")) tell(l -> l.onDictation(on ? 1 : line.endsWith(" 2") ? 2 : 0));
             }
         } catch (IOException ignored) {
         }
@@ -130,6 +134,7 @@ final class DesktopLink {
     private void disconnect() {
         connected = false;
         activeWindow = "";
+        tell(l -> l.onDictation(0));
         output = null;
         try {
             if (socket != null) socket.close();

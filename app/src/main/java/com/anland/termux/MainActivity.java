@@ -123,6 +123,8 @@ public class MainActivity extends ComponentActivity
     // shrinking it: the bar rides up with the keyboard but the surface keeps
     // its full size. See relayout() and buildExtraKeysBar().
     private static final String KEY_KEYBOARD_FLOATING = "keyboard_floating";
+    /** Also while a keyboard is attached. Has no switch, it is for trying the button out. */
+    private static final String KEY_DICTATION_BUTTON_ALWAYS = "dictation_button_always";
     private boolean mKeyboardFloating = true;
     // Persistent "tap to open Settings" notification, toggleable in Settings > General.
     private static final String KEY_NOTIFICATION_ENABLED = "settings_notification";
@@ -203,6 +205,8 @@ public class MainActivity extends ComponentActivity
     /** One link to the desktop, shared across activity restarts. */
     static final DesktopLink sDesktopLink = new DesktopLink();
     private PadGestures mPad;
+    private DictationButton mDictationButton;
+    private int mDictationState;
     private final KeyTranslator mKeys = new KeyTranslator(new KeyTranslator.Sink() {
         @Override public void key(int code, boolean down) { Native.nativeSendKey(down ? 0 : 1, code); }
         @Override public void action(String name) {
@@ -558,6 +562,19 @@ public class MainActivity extends ComponentActivity
                 FrameLayout.LayoutParams.MATCH_PARENT));
         setHudOverlayVisible(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getBoolean(KEY_USE_HUD_OVERLAY, false));
+        mDictationButton = new DictationButton(this, getSharedPreferences(PREFS_NAME, MODE_PRIVATE), new DictationButton.Host() {
+            @Override public void toggleDictation() {
+                sDesktopLink.action("dictation");
+                systemIme.showSystemKeyboard(false); // who speaks does not type
+            }
+            @Override public void startDictation() {
+                sDesktopLink.action("dictation start");
+                systemIme.showSystemKeyboard(false);
+            }
+            @Override public void stopDictation() { sDesktopLink.action("dictation stop"); }
+        });
+        root.addView(mDictationButton, new FrameLayout.LayoutParams(mDictationButton.size(), mDictationButton.size()));
+        root.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> placeDictationButton());
 
         // Keep the SurfaceView alive and sized for the native connection loop.
         // A separate layer keeps desktop overlays below the launch screen.
@@ -1290,6 +1307,7 @@ public class MainActivity extends ComponentActivity
             Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
         mPipTransitionPending = false;
+        updateDictationButton();
 
         if (isInPictureInPictureMode) {
             setExtraKeysBarVisible(false);
@@ -1515,6 +1533,22 @@ public class MainActivity extends ComponentActivity
             mCoveredHeight = covered;
             sDesktopLink.keyboardHeight(covered / (float) mRoot.getHeight());
         }
+        placeDictationButton();
+    }
+
+    private void placeDictationButton() {
+        if (mDictationButton == null) return;
+        int keyboard = mImeBottom > 0 ? mImeBottom + (extraKeysBar != null && extraKeysBar.getVisibility() == View.VISIBLE ? mBarHeight : 0) : 0;
+        mDictationButton.setRoom(mRoot.getWidth() - mRoot.getPaddingLeft() - mRoot.getPaddingRight(),
+                mRoot.getHeight() - mRoot.getPaddingTop() - mRoot.getPaddingBottom(), keyboard);
+    }
+
+    private void updateDictationButton() {
+        if (mDictationButton == null) return;
+        boolean always = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_DICTATION_BUTTON_ALWAYS, false);
+        mDictationButton.setListening(mDictationState == 2);
+        mDictationButton.setVisibility(mDictationState > 0 && (always || !isKeyboardAttached()) && !isHudEditing() && !isInPictureInPictureMode()
+                ? View.VISIBLE : View.GONE);
     }
 
     private void refreshHudOverlay() {
@@ -1997,14 +2031,19 @@ public class MainActivity extends ComponentActivity
     private final InputManager.InputDeviceListener mPointerDevices = new InputManager.InputDeviceListener() {
         @Override public void onInputDeviceAdded(int id) {
             hideCursorAgain(id);
-            sDesktopLink.keyboardAttached(isKeyboardAttached());
+            reportKeyboard();
         }
         @Override public void onInputDeviceChanged(int id) {
             hideCursorAgain(id);
             // Android calls a new keyboard one only after the first letter.
-            sDesktopLink.keyboardAttached(isKeyboardAttached());
+            reportKeyboard();
         }
-        @Override public void onInputDeviceRemoved(int id) { sDesktopLink.keyboardAttached(isKeyboardAttached()); }
+        @Override public void onInputDeviceRemoved(int id) { reportKeyboard(); }
+
+        private void reportKeyboard() {
+            sDesktopLink.keyboardAttached(isKeyboardAttached());
+            updateDictationButton();
+        }
 
         private void hideCursorAgain(int id) {
             InputDevice device = InputDevice.getDevice(id);
@@ -2018,6 +2057,10 @@ public class MainActivity extends ComponentActivity
     private final DesktopLink.Listener mDesktopListener = new DesktopLink.Listener() {
         @Override public void onDisplayWanted(boolean on) { switchDisplay(on); }
         @Override public void onKeyboardWanted(boolean wanted) { systemIme.showSystemKeyboard(wanted); }
+        @Override public void onDictation(int state) {
+            mDictationState = state;
+            updateDictationButton();
+        }
         @Override public void onDesktopConnected() {
             sDesktopLink.keyboardAttached(isKeyboardAttached());
             tellLook();
