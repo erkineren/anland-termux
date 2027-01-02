@@ -7,6 +7,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
+import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -1206,7 +1207,9 @@ public class MainActivity extends ComponentActivity
         super.onStart();
         AndroidOverlays.hide(this);
         switchDisplay(true);
+        mPosition.update(this);
         sDesktopLink.action("wake");
+        tellLook();
         mDesktopStartDue = true;
         // Visible again but possibly not resumed (another window holds the focus).
         requestMediaAudioFocus();
@@ -1215,6 +1218,32 @@ public class MainActivity extends ComponentActivity
             reconnectNative();
         mRoot.removeCallbacks(mCheckConnection);
         mCheckConnection.run();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration next) {
+        super.onConfigurationChanged(next);
+        tellLook();
+    }
+
+    /** Set while the tile for the dark theme has overruled the sun, until the next sunset or sunrise. The last one is Lenovo's. */
+    private static final String[] NIGHT_OVERRIDES = {"ui_night_mode_override_on", "ui_night_mode_override_off", "ui_night_mode_zui_override"};
+
+    /**
+     * Dark or light chosen by hand on Android counts for the desktop as well. Otherwise the desktop follows the sun itself:
+     * Android changes only once the display is off.
+     */
+    private void tellLook() {
+        int mode = getSystemService(UiModeManager.class).getNightMode();
+        boolean chosen = mode == UiModeManager.MODE_NIGHT_YES || mode == UiModeManager.MODE_NIGHT_NO;
+        try {
+            for (String override : NIGHT_OVERRIDES)
+                chosen |= Settings.Secure.getInt(getContentResolver(), override, 0) != 0;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Android does not tell whether its dark theme was chosen by hand", e);
+        }
+        boolean night = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        sDesktopLink.action("look " + (!chosen ? "auto" : night ? "dark" : "light"));
     }
 
     // Disconnect only once the activity is no longer visible. The standard APK shares
@@ -1961,14 +1990,18 @@ public class MainActivity extends ComponentActivity
             hideCursorAgain(id);
             sDesktopLink.keyboardAttached(isKeyboardAttached());
         }
-        @Override public void onInputDeviceChanged(int id) { hideCursorAgain(id); }
+        @Override public void onInputDeviceChanged(int id) {
+            hideCursorAgain(id);
+            // Android calls a new keyboard one only after the first letter.
+            sDesktopLink.keyboardAttached(isKeyboardAttached());
+        }
         @Override public void onInputDeviceRemoved(int id) { sDesktopLink.keyboardAttached(isKeyboardAttached()); }
 
         private void hideCursorAgain(int id) {
             InputDevice device = InputDevice.getDevice(id);
             if (device == null || !device.supportsSource(InputDevice.SOURCE_MOUSE)) return;
             forgetCursorHidden();
-            setupCursorHiding();
+            if (!isShowingDisconnectedScreen()) setupCursorHiding();
             KeyInterceptor.recheck();
         }
     };
@@ -1976,7 +2009,10 @@ public class MainActivity extends ComponentActivity
     private final DesktopLink.Listener mDesktopListener = new DesktopLink.Listener() {
         @Override public void onDisplayWanted(boolean on) { switchDisplay(on); }
         @Override public void onKeyboardWanted(boolean wanted) { systemIme.showSystemKeyboard(wanted); }
-        @Override public void onDesktopConnected() { sDesktopLink.keyboardAttached(isKeyboardAttached()); }
+        @Override public void onDesktopConnected() {
+            sDesktopLink.keyboardAttached(isKeyboardAttached());
+            tellLook();
+        }
     };
 
     private static boolean isKeyboardAttached() {
@@ -1997,6 +2033,7 @@ public class MainActivity extends ComponentActivity
     private final Pen mPen = new Pen(sDesktopLink);
     private final BatteryState mBatteryState = new BatteryState();
     private final NetworkState mNetworkState = new NetworkState();
+    private final Position mPosition = new Position();
 
     boolean isPointerInterceptReady() {
         // Everything the mouse should reach besides the desktop needs the normal way through Android.
