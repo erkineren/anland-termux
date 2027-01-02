@@ -93,6 +93,12 @@ static int cfg_compatible_fd = -1;
 static char cfg_helper_path[512] = "";
 static char cfg_bridge_path[512] = "";
 
+/* DesktopPointer, when it shows the pointer itself. Its class is looked up from a Java thread, the event
+ * thread would not find it. */
+static jclass g_pointer_class = NULL;
+static jmethodID g_pointer_image = NULL;
+static atomic_bool cfg_separate_pointer = false;
+
 static bool motion_has_last = false;
 static float motion_last_x = 0.0f;
 static float motion_last_y = 0.0f;
@@ -212,6 +218,28 @@ static void send_refresh_rate(struct consumer_state *s)
     push_input_event(s->ctx, &ev);
 }
 
+static void receive_pointer(struct consumer_state *s, JNIEnv *env, const struct OutputEvent *ev)
+{
+    const uint32_t size = ev->cursor.size;
+    if (size != (uint32_t)ev->cursor.width * ev->cursor.height * 4 && size != 0)
+        return;
+    jbyteArray pixels = (*env)->NewByteArray(env, (jsize)size);
+    jbyte *data = pixels && size ? (*env)->GetByteArrayElements(env, pixels, NULL) : NULL;
+    bool complete = size == 0 || (data && poll_output_event_extend_data(s->ctx, data, size, 1000) == 1);
+    if (data)
+        (*env)->ReleaseByteArrayElements(env, pixels, data, 0);
+    if (pixels && complete && g_pointer_image)
+        (*env)->CallStaticVoidMethod(env, g_pointer_class, g_pointer_image, pixels,
+                                     ev->cursor.width, ev->cursor.height, ev->cursor.hotspot_x, ev->cursor.hotspot_y,
+                                     ev->cursor.x, ev->cursor.y);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    if (pixels)
+        (*env)->DeleteLocalRef(env, pixels);
+}
+
 /*
  * Event thread: listens for output events (clipboard, etc.) from the producer
  * on the data_fd. Runs while s->event_running is true.
@@ -266,6 +294,8 @@ static void *event_thread_func(void *arg)
                 }
             }
             free(buf);
+        } else if (ev.type == OUTPUT_TYPE_CURSOR) {
+            receive_pointer(s, env, &ev);
         } else {
             /* Unknown or zero-length event: drain any trailing data if size > 0 */
             LOGI("event thread: unknown output event type=%u size=%u", ev.type, ev.clipboard.size);
@@ -504,6 +534,7 @@ static int do_connect(struct consumer_state *s)
 
     set_screen_info(s->ctx, s->screen_w, s->screen_h,
                     PIXEL_FORMAT_RGBA_8888, s->refresh_mhz);
+    set_extra_features(s->ctx, atomic_load(&cfg_separate_pointer) ? ANLAND_FEATURE_CURSOR_LAYER : 0);
     push_dmabufs(s->ctx, s->dmabuf_fds, s->dmabuf_infos, s->buf_count);
 
     /* Register the camera service only when it was initialised (i.e. the user
@@ -560,6 +591,8 @@ static void on_exit_fallback(void *userdata)
 {
     struct consumer_state *s = userdata;
     LOGI("exit fallback triggered");
+
+    audio_set_ctx(s->ctx);   /* on_fallback() detached it, this connection has a new audio fd */
 
     send_refresh_rate(&g_state);
     
@@ -745,6 +778,21 @@ Java_com_anland_termux_Native_nativeSetCustomResolution(
     cfg_custom_height = height;
     pthread_mutex_unlock(&cfg_lock);
     LOGI("custom resolution: %dx%d", width, height);
+}
+
+JNIEXPORT void JNICALL
+Java_com_anland_termux_Native_nativeShowPointer(
+    JNIEnv *env, jclass clazz, jboolean separately)
+{
+    (void)clazz;
+    if (separately && !g_pointer_class) {
+        jclass found = (*env)->FindClass(env, "com/anland/termux/DesktopPointer");
+        if (found) {
+            g_pointer_class = (*env)->NewGlobalRef(env, found);
+            g_pointer_image = (*env)->GetStaticMethodID(env, found, "onImage", "([BIIIIII)V");
+        }
+    }
+    atomic_store(&cfg_separate_pointer, separately && g_pointer_image);
 }
 
 JNIEXPORT void JNICALL

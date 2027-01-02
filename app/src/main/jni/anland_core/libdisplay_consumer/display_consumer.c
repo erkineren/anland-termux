@@ -61,6 +61,7 @@ struct display_ctx {
     void (*exit_fallback_cb)(void *);
     void  *fallback_userdata;
     void  *exit_fallback_userdata;
+    uint32_t        extra_features;
     struct service_info *services;
     int             num_services;
     struct resources *resources;
@@ -74,6 +75,11 @@ static void arm_data_lock(struct display_ctx *ctx)
 {
     ctx->services_sent_mask = 0;
     ctx->data_needs_lock = (ctx->num_services > 0);
+}
+
+void set_extra_features(display_ctx *ctx, uint32_t features)
+{
+    ctx->extra_features = features;
 }
 
 void allocate_services(struct display_ctx *ctx, struct service_info *services, int num_services){
@@ -258,7 +264,7 @@ static bool try_exit_fallback(display_ctx *ctx)
      * Only an explicit fence-channel ACK disables our legacy watchdog. */
     struct InputEvent capabilities = {
         .type = INPUT_TYPE_CAPABILITIES,
-        .capabilities.features = ANLAND_FEATURE_IDLE_RENDERING,
+        .capabilities.features = ANLAND_FEATURE_IDLE_RENDERING | ctx->extra_features,
     };
     if (push_input_event(ctx, &capabilities) < 0)
         return false;

@@ -29,6 +29,9 @@ int  get_audio_fd(display_ctx *ctx);
 void handle_unhandled_event(display_ctx *ctx, const struct OutputEvent *event);
 
 
+/* ANLAND_FEATURE_* beyond those of this library, announced with every connection. Call it before push_dmabufs(). */
+void set_extra_features(display_ctx *ctx, uint32_t features);
+
 struct resources {
     uint32_t service_type;
     int32_t type;

@@ -23,6 +23,8 @@ public final class Native {
     // nativeClipListening / nativeClipboardSync). It is stored as the global ref
     // used by the event thread's clipboard callbacks.
     public static native void nativeStart(Surface surface, Object callbackTarget);
+    /** Before nativeStart: the pointer is shown by DesktopPointer and not drawn into the picture. */
+    public static native void nativeShowPointer(boolean separately);
     public static native void nativeStop();
     public static native boolean nativeIsConnected();
     public static native void nativeSetCustomResolution(int width, int height);

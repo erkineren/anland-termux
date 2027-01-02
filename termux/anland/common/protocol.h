@@ -22,6 +22,8 @@
 #define FENCE_MSG_ABORTED 1
 #define FENCE_MSG_IDLE_CAPABLE 2
 #define ANLAND_FEATURE_IDLE_RENDERING (1u << 0)
+/* The consumer shows the pointer itself, see OUTPUT_TYPE_CURSOR. */
+#define ANLAND_FEATURE_CURSOR_LAYER (1u << 1)
 
 #define MAX_BUFS 8
 
@@ -81,6 +83,7 @@ struct buf_info {
 
 #define OUTPUT_TYPE_CLIPBOARD 1
 #define OUTPUT_TYPE_RESOURCES_REQUEST 2
+#define OUTPUT_TYPE_CURSOR 3
 
 
 
@@ -148,6 +151,14 @@ struct OutputEvent{
             uint32_t type;
             uint32_t args[3]; //support 3 args
         } resources_request;
+        /* In pixels of the screen. size bytes of premultiplied RGBA follow, width * height * 4.
+         * Without them the pointer only moved, and without a width it is hidden. */
+        struct {
+            uint32_t size;
+            uint16_t width, height;
+            int16_t  hotspot_x, hotspot_y;
+            int16_t  x, y;
+        } cursor;
         struct
         {
             uint32_t padding[4];
@@ -180,7 +191,7 @@ struct OutputEvent{
 /* producer -> consumer, payload: one uint32_t. 1 while something on the desktop records
  * from the virtual source, 0 otherwise. The consumer keeps the microphone closed while
  * it is 0. A consumer that never receives this message keeps the microphone open. */
-#define AUDIO_MSG_CAPTURE 3
+#define AUDIO_MSG_CAPTURE 5   /* 3 and 4 are reserved for shared memory in the producer */
 
 /* PCM sample format codes for struct audio_format.format. */
 #define AUDIO_FORMAT_S16LE 0

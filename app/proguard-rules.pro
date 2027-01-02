@@ -5,6 +5,7 @@
 
 # native_consumer.c calls these methods through GetMethodID on Clipboard.
 -keep class com.anland.termux.Clipboard { *; }
+-keep class com.anland.termux.DesktopPointer { static void onImage(...); }
 
 # Older Termux packages invoke this APK entry point by name through app_process.
 # The packaged bridge does not depend on it.
